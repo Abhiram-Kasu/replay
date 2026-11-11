@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt::Display;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -146,13 +146,18 @@ impl<'a> BinaryWriter<'a> {
 
 impl Display for TimedEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} {:?}", self.time, self.event).expect("Failed to display TimedEvent");
-        Ok(())
+        write!(f, "{} {:?}", self.time, self.event)
     }
 }
 
 pub trait Observer {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>>;
+
+    /// Close the observer, drain queued events and report write/flush failures.
+    /// Built-in observers support repeated calls. Drop is best-effort only.
+    fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
 }
 
 pub struct ConsoleLogger {
@@ -168,17 +173,22 @@ impl ConsoleLogger {
 impl Default for ConsoleLogger {
     fn default() -> Self {
         Self {
-            worker: Worker::new(move |event| println!("[ConsoleLogger] {event}")),
+            worker: Worker::new(move |event| {
+                writeln!(io::stdout().lock(), "[ConsoleLogger] {event}")
+            }),
         }
     }
 }
 
 impl Observer for ConsoleLogger {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
-        self.worker
-            .sender()
-            .send(*event)
-            .map_err(|err| Box::new(err) as Box<dyn Error>)
+        self.worker.send(*event)?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+        self.worker.shutdown()?;
+        Ok(())
     }
 }
 
@@ -196,11 +206,18 @@ impl<const NUM: usize> MultiObserver<NUM> {
 impl<const NUM: usize> Observer for MultiObserver<NUM> {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
         for observer in &mut self.observers {
-            if let Some(e) = observer.log(event).err() {
-                return Err(e);
-            }
+            observer.log(event)?;
         }
         Ok(())
+    }
+    fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut first_error = None;
+        for observer in &mut self.observers {
+            if let Err(error) = observer.finish() {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
     }
 }
 
@@ -213,14 +230,16 @@ pub struct BufferedFileObserver {
 impl BufferedFileObserver {
     pub const DEFAULT_BUFFER_SIZE: usize = 8 * 1024;
     pub fn with_capacity(file: File, buffer_size: usize) -> Self {
-        let mut buf_writer = BufWriter::with_capacity(buffer_size, file);
+        let buf_writer = BufWriter::with_capacity(buffer_size, file);
         let mut output = [0; TimedEvent::MAX_BINARY_LEN];
-        let worker = Worker::new(move |event: TimedEvent| {
-            let len = event.encode_into(&mut output);
-            if let Err(err) = buf_writer.write_all(&output[..len]) {
-                eprintln!("Failed to write {event}: {err}");
-            }
-        });
+        let worker = Worker::with_state(
+            buf_writer,
+            move |writer, event: TimedEvent| {
+                let len = event.encode_into(&mut output);
+                writer.write_all(&output[..len])
+            },
+            Write::flush,
+        );
 
         Self { worker }
     }
@@ -232,10 +251,13 @@ impl BufferedFileObserver {
 
 impl Observer for BufferedFileObserver {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
-        self.worker
-            .sender()
-            .send(*event)
-            .map_err(|err| Box::new(err) as Box<dyn Error>)
+        self.worker.send(*event)?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+        self.worker.shutdown()?;
+        Ok(())
     }
 }
 
@@ -257,14 +279,23 @@ struct MemoryMappedFileObserverState {
 
 impl Observer for MemoryMappedFileObserver {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
-        self.worker.sender().send(*event)?;
+        self.worker.send(*event)?;
+        Ok(())
+    }
+
+    fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+        self.worker.shutdown()?;
+        self.file.set_len(
+            self.total_file_size
+                .load(std::sync::atomic::Ordering::Acquire) as u64,
+        )?;
         Ok(())
     }
 }
 
 impl FileObserver for MemoryMappedFileObserver {}
 impl MemoryMappedFileObserverState {
-    fn ensure_capacity(&mut self, required_size: usize) -> Result<(), Box<dyn Error>> {
+    fn ensure_capacity(&mut self, required_size: usize) -> io::Result<()> {
         if required_size <= self.mmap.len() {
             return Ok(());
         }
@@ -283,60 +314,52 @@ impl MemoryMappedFileObserverState {
     }
 }
 
-impl Drop for MemoryMappedFileObserverState {
-    fn drop(&mut self) {
-        self.mmap
-            .flush()
-            .expect("Failed to flush memory-mapped log on worker shutdown");
-        self.total_file_size
-            .store(self.offset, std::sync::atomic::Ordering::Release);
-    }
-}
-
 impl Drop for MemoryMappedFileObserver {
     fn drop(&mut self) {
-        self.worker
-            .shutdown()
-            .expect("Failed to stop memory-mapped observer worker");
-        self.file
-            .set_len(
-                self.total_file_size
-                    .load(std::sync::atomic::Ordering::Acquire) as u64,
-            )
-            .expect("Failed to truncate file");
+        let _ = self.finish();
     }
 }
 
 impl MemoryMappedFileObserver {
-    // we will just overwrite anything in the file, maybe in the future have a pointer into the file from where we can start writing
+    /// Overwrites the file. The caller must ensure no other handle or process
+    /// modifies or truncates it until this observer is dropped.
     pub fn new(file: File, initial_size: usize) -> Result<Self, Box<dyn Error>> {
         if initial_size == 0 {
             return Err("memory-mapped file observer requires a non-zero initial size".into());
         }
         file.set_len(initial_size as u64)?;
+        // SAFETY: the caller must not modify or truncate the backing file while
+        // this observer owns it; the worker exclusively owns the mapping.
         let mmap = unsafe { MmapOptions::default().len(initial_size).map_mut(&file) }?;
 
         let total_file_size = Arc::new(AtomicUsize::new(0));
-        let mut state = MemoryMappedFileObserverState {
+        let state = MemoryMappedFileObserverState {
             mmap,
             file: file.try_clone()?,
             offset: 0,
             total_file_size: Arc::clone(&total_file_size),
         };
 
-        let worker = Worker::new(move |event: TimedEvent| {
-            let st = &mut state;
-            let len = event.binary_len();
-            let required_size = st
-                .offset
-                .checked_add(len)
-                .expect("memory-mapped log size overflow");
-            st.ensure_capacity(required_size)
-                .expect("Failed to grow memory-mapped log");
-
-            event.encode_into(&mut st.mmap[st.offset..required_size]);
-            st.offset = required_size;
-        });
+        let worker = Worker::with_state(
+            state,
+            |st, event: TimedEvent| {
+                let len = event.binary_len();
+                let required_size = st
+                    .offset
+                    .checked_add(len)
+                    .ok_or_else(|| io::Error::other("memory-mapped log size overflow"))?;
+                st.ensure_capacity(required_size)?;
+                event.encode_into(&mut st.mmap[st.offset..required_size]);
+                st.offset = required_size;
+                Ok(())
+            },
+            |st| {
+                st.mmap.flush()?;
+                st.total_file_size
+                    .store(st.offset, std::sync::atomic::Ordering::Release);
+                Ok(())
+            },
+        );
         Ok(Self {
             worker,
             file,

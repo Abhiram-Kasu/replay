@@ -62,4 +62,6 @@ fn main() {
 
     println!("trades: {trades:#?}");
     println!("best ask: {:?}", book.best_ask());
+    book.cancel(2).expect("remaining order can be cancelled");
+    book.finish().expect("observers completed successfully");
 }

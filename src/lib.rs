@@ -69,7 +69,22 @@ pub enum BookError {
     ZeroQuantity,
     DuplicateOrderId(OrderId),
     UnknownOrderId(OrderId),
+    /// Logging failed. The book is fail-stop; the command may have taken effect.
+    ObserverFailure(String),
 }
+
+impl std::fmt::Display for BookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonPositivePrice => write!(f, "price must be positive"),
+            Self::ZeroQuantity => write!(f, "quantity must be nonzero"),
+            Self::DuplicateOrderId(id) => write!(f, "order ID {id} was already used"),
+            Self::UnknownOrderId(id) => write!(f, "order ID {id} is not resting"),
+            Self::ObserverFailure(error) => write!(f, "observer failed: {error}"),
+        }
+    }
+}
+impl std::error::Error for BookError {}
 
 #[derive(Debug, Default)]
 struct PriceLevel {
@@ -92,6 +107,7 @@ struct RestingOrder {
 #[derive(Default)]
 pub struct OrderBook {
     observer: Option<Box<dyn Observer>>,
+    observer_failure: Option<String>,
     bids: BTreeMap<Price, PriceLevel>,
     asks: BTreeMap<Price, PriceLevel>,
     resting_orders: BTreeMap<OrderId, RestingOrder>,
@@ -133,22 +149,22 @@ impl OrderBook {
     /// Submit a limit order, immediately matching any executable quantity.
     /// Returns fills in their exact matching order.
     pub fn submit(&mut self, order: LimitOrder) -> Result<Vec<Trade>, BookError> {
+        self.check_observer()?;
         if order.price.get() <= 0 {
             return Err(BookError::NonPositivePrice);
         }
         if order.quantity == 0 {
             return Err(BookError::ZeroQuantity);
         }
-        if !self.seen_order_ids.insert(order.id) {
+        if self.seen_order_ids.contains(&order.id) {
             return Err(BookError::DuplicateOrderId(order.id));
         }
 
         let mut remaining = order.quantity;
         let mut trades = Vec::new();
 
-        if let Some(ob) = &mut self.observer {
-            ob.log(&Event::New(order).into()).expect("Failed to log");
-        }
+        self.publish(Event::New(order))?;
+        self.seen_order_ids.insert(order.id);
 
         match order.side {
             Side::Buy => {
@@ -188,10 +204,8 @@ impl OrderBook {
             );
         }
 
-        if let Some(ob) = &mut self.observer {
-            for trade in &trades {
-                ob.log(&Event::Trade(*trade).into()).expect("Failed to log");
-            }
+        for trade in &trades {
+            self.publish(Event::Trade(*trade))?;
         }
 
         Ok(trades)
@@ -199,6 +213,7 @@ impl OrderBook {
 
     /// Remove the unfilled portion of a resting order.
     pub fn cancel(&mut self, id: OrderId) -> Result<CancelledOrder, BookError> {
+        self.check_observer()?;
         let order = self
             .resting_orders
             .remove(&id)
@@ -221,10 +236,7 @@ impl OrderBook {
             levels.remove(&order.price);
         }
 
-        if let Some(ob) = &mut self.observer {
-            ob.log(&Event::Cancel { order_id: id }.into())
-                .expect("Failed to Log");
-        }
+        self.publish(Event::Cancel { order_id: id })?;
 
         Ok(CancelledOrder {
             id,
@@ -232,6 +244,35 @@ impl OrderBook {
             price: order.price,
             quantity: order.remaining,
         })
+    }
+
+    /// Consume the book, drain observer queues, and report asynchronous errors.
+    /// Call this to verify successful output; dropping the book is best-effort.
+    pub fn finish(mut self) -> Result<(), BookError> {
+        let completion = self
+            .observer
+            .as_mut()
+            .map_or(Ok(()), |observer| observer.finish());
+        self.check_observer()?;
+        completion.map_err(|error| BookError::ObserverFailure(error.to_string()))
+    }
+
+    fn check_observer(&self) -> Result<(), BookError> {
+        match &self.observer_failure {
+            Some(error) => Err(BookError::ObserverFailure(error.clone())),
+            None => Ok(()),
+        }
+    }
+
+    fn publish(&mut self, event: Event) -> Result<(), BookError> {
+        if let Some(observer) = &mut self.observer
+            && let Err(error) = observer.log(&event.into())
+        {
+            let message = error.to_string();
+            self.observer_failure = Some(message.clone());
+            return Err(BookError::ObserverFailure(message));
+        }
+        Ok(())
     }
 
     pub fn best_bid(&self) -> Option<Level> {

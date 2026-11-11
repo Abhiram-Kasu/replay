@@ -162,3 +162,23 @@ fn seeded_sessions_match_a_reference_model() {
         assert_eq!(book.resting_order_count(), 0);
     }
 }
+
+#[test]
+fn observer_failure_stops_subsequent_commands_without_panicking() {
+    struct FailingObserver;
+    impl replay::observe::Observer for FailingObserver {
+        fn log(
+            &mut self,
+            _: &replay::observe::TimedEvent,
+        ) -> Result<(), Box<dyn std::error::Error>> {
+            Err(std::io::Error::other("disk failure").into())
+        }
+    }
+    let mut book = OrderBook::new_with_observer(FailingObserver);
+    let expected = Err(BookError::ObserverFailure("disk failure".into()));
+    assert_eq!(book.submit(order(1, Side::Buy, 100, 1)), expected);
+    assert_eq!(book.submit(order(2, Side::Sell, 100, 1)), expected);
+    assert!(matches!(book.cancel(1), Err(BookError::ObserverFailure(_))));
+    assert_eq!(book.resting_order_count(), 0);
+    assert!(book.finish().is_err());
+}
