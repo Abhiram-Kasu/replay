@@ -46,7 +46,7 @@ fn submit_crossing_orders(book: &mut OrderBook) {
 fn run_with_observer(observer: impl Observer + 'static) {
     let mut book = OrderBook::new_with_observer(observer);
     submit_crossing_orders(&mut book);
-    drop(book);
+    book.finish().unwrap();
 }
 
 fn benchmark_file_path(observer_name: &str) -> PathBuf {
@@ -55,6 +55,27 @@ fn benchmark_file_path(observer_name: &str) -> PathBuf {
         "replay-{observer_name}-bench-{}-{id}.log",
         std::process::id()
     ))
+}
+
+// Each iteration owns a distinct file. Criterion can prepare multiple inputs
+// before timing them, so reusing a path could truncate a live mmap or log.
+struct TemporaryLog(PathBuf);
+
+impl Drop for TemporaryLog {
+    fn drop(&mut self) {
+        fs::remove_file(&self.0).unwrap();
+    }
+}
+
+fn temporary_log(name: &str) -> (File, TemporaryLog) {
+    let path = benchmark_file_path(name);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    (file, TemporaryLog(path))
 }
 
 fn observer_benchmarks(c: &mut Criterion) {
@@ -69,35 +90,27 @@ fn observer_benchmarks(c: &mut Criterion) {
         });
     });
 
-    let buffered_path = benchmark_file_path("buffered");
     group.bench_function(BenchmarkId::new("buffered_file", TRADE_COUNT), |b| {
         b.iter_batched(
-            || File::create(&buffered_path).unwrap(),
-            |file| run_with_observer(BufferedFileObserver::new(file)),
-            BatchSize::SmallInput,
+            || temporary_log("buffered"),
+            |(file, log)| {
+                run_with_observer(BufferedFileObserver::new(file));
+                log
+            },
+            BatchSize::PerIteration,
         );
     });
-    let _ = fs::remove_file(&buffered_path);
 
-    let mmap_path = benchmark_file_path("mmap");
     group.bench_function(BenchmarkId::new("memory_mapped_file", TRADE_COUNT), |b| {
         b.iter_batched(
-            || {
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&mmap_path)
-                    .unwrap()
+            || temporary_log("mmap"),
+            |(file, log)| {
+                run_with_observer(MemoryMappedFileObserver::new(file, MMAP_INITIAL_SIZE).unwrap());
+                log
             },
-            |file| {
-                run_with_observer(MemoryMappedFileObserver::new(file, MMAP_INITIAL_SIZE).unwrap())
-            },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         );
     });
-    let _ = fs::remove_file(&mmap_path);
 
     group.finish();
 }
