@@ -49,7 +49,8 @@ pub struct Trade {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Level {
     pub price: Price,
-    pub quantity: Quantity,
+    /// Aggregate lots; widened so multiple valid u64 orders cannot overflow.
+    pub quantity: u128,
     pub order_count: usize,
 }
 
@@ -132,6 +133,9 @@ impl OrderBook {
     /// Submit a limit order, immediately matching any executable quantity.
     /// Returns fills in their exact matching order.
     pub fn submit(&mut self, order: LimitOrder) -> Result<Vec<Trade>, BookError> {
+        if order.price.get() <= 0 {
+            return Err(BookError::NonPositivePrice);
+        }
         if order.quantity == 0 {
             return Err(BookError::ZeroQuantity);
         }
@@ -343,7 +347,7 @@ impl OrderBook {
         let quantity = level
             .queue
             .iter()
-            .map(|id| self.resting_orders[id].remaining)
+            .map(|id| u128::from(self.resting_orders[id].remaining))
             .sum();
         Level {
             price,
