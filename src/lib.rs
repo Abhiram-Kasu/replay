@@ -156,7 +156,7 @@ impl OrderBook {
         if order.quantity == 0 {
             return Err(BookError::ZeroQuantity);
         }
-        if self.seen_order_ids.contains(&order.id) {
+        if !self.seen_order_ids.insert(order.id) {
             return Err(BookError::DuplicateOrderId(order.id));
         }
 
@@ -164,7 +164,6 @@ impl OrderBook {
         let mut trades = Vec::new();
 
         self.publish(Event::New(order))?;
-        self.seen_order_ids.insert(order.id);
 
         match order.side {
             Side::Buy => {
