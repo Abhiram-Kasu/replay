@@ -375,6 +375,135 @@ mod tests {
     use std::fs::{self, OpenOptions};
     use std::num::NonZero;
 
+    fn temp_path(label: &str) -> std::path::PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        std::env::temp_dir().join(format!(
+            "replay-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn file_observers_write_identical_complete_streams() {
+        let buffered_path = temp_path("buffered");
+        let mmap_path = temp_path("mmap");
+        let mut buffered =
+            BufferedFileObserver::with_capacity(File::create(&buffered_path).unwrap(), 17);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&mmap_path)
+            .unwrap();
+        let mut mmap = MemoryMappedFileObserver::new(file, 1).unwrap();
+        let price = NonZero::new(123).unwrap();
+        let events = [
+            Event::New(LimitOrder {
+                id: 1,
+                side: Side::Buy,
+                price,
+                quantity: 7,
+            }),
+            Event::New(LimitOrder {
+                id: 2,
+                side: Side::Sell,
+                price,
+                quantity: 3,
+            }),
+            Event::Trade(Trade {
+                maker_id: 1,
+                taker_id: 2,
+                price,
+                quantity: 3,
+            }),
+            Event::Cancel { order_id: 1 },
+            Event::Amend {
+                order_id: 2,
+                new_price: None,
+                new_quantity: None,
+            },
+            Event::Amend {
+                order_id: 2,
+                new_price: Some(price),
+                new_quantity: Some(4),
+            },
+        ];
+        let mut expected = Vec::new();
+        for time in 0..1000 {
+            for event in events {
+                let event = TimedEvent { event, time };
+                buffered.log(&event).unwrap();
+                mmap.log(&event).unwrap();
+                let mut output = [0; TimedEvent::MAX_BINARY_LEN];
+                let len = event.encode_into(&mut output);
+                assert_eq!(len, event.binary_len());
+                expected.extend_from_slice(&output[..len]);
+            }
+        }
+        buffered.finish().unwrap();
+        mmap.finish().unwrap();
+        buffered.finish().unwrap();
+        mmap.finish().unwrap();
+        assert!(buffered.log(&Event::Cancel { order_id: 9 }.into()).is_err());
+        assert!(mmap.log(&Event::Cancel { order_id: 9 }.into()).is_err());
+        assert_eq!(fs::read(&buffered_path).unwrap(), expected);
+        assert_eq!(fs::read(&mmap_path).unwrap(), expected);
+        drop(buffered);
+        drop(mmap);
+        fs::remove_file(buffered_path).unwrap();
+        fs::remove_file(mmap_path).unwrap();
+    }
+
+    #[test]
+    fn binary_records_have_stable_tags_and_little_endian_fields() {
+        let event = TimedEvent {
+            time: 5,
+            event: Event::New(LimitOrder {
+                id: 9,
+                side: Side::Sell,
+                price: NonZero::new(123).unwrap(),
+                quantity: 7,
+            }),
+        };
+        let mut output = [0; TimedEvent::MAX_BINARY_LEN];
+        assert_eq!(event.encode_into(&mut output), 42);
+        let mut expected = vec![1];
+        expected.extend_from_slice(&5_u128.to_le_bytes());
+        expected.extend_from_slice(&9_u64.to_le_bytes());
+        expected.push(1);
+        expected.extend_from_slice(&123_i64.to_le_bytes());
+        expected.extend_from_slice(&7_u64.to_le_bytes());
+        assert_eq!(&output[..42], expected);
+    }
+
+    #[test]
+    fn buffered_observer_reports_flush_errors() {
+        let path = temp_path("readonly");
+        File::create(&path).unwrap();
+        let mut observer = BufferedFileObserver::new(File::open(&path).unwrap());
+        observer.log(&Event::Cancel { order_id: 1 }.into()).unwrap();
+        assert!(observer.finish().is_err());
+        drop(observer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn empty_observers_produce_empty_files() {
+        let path = temp_path("empty");
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        let mut observer = MemoryMappedFileObserver::new(file, 64).unwrap();
+        observer.finish().unwrap();
+        assert!(fs::read(&path).unwrap().is_empty());
+        drop(observer);
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn memory_mapped_observer_grows_the_backing_file() {
         let path = std::env::temp_dir().join(format!(
