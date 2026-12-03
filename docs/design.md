@@ -13,24 +13,29 @@ bid/ask quantities are summed on request in O(K), using u128. The seen-ID set gr
 with every accepted order throughout the session. These are deliberate reference
 engine choices; benchmark evidence should drive changes.
 
-## Binary observer layout (legacy, unversioned)
+## Binary log format (version 1)
 
-All integers are little endian. Every record starts with `tag: u8` then a UNIX
-wall-clock timestamp in nanoseconds (`u128`). There is no file header, padding,
-record count, checksum, or sequence number. Record sizes include this 17-byte prefix.
+All integers are little endian. Every file starts with a 6-byte header: magic
+`RPLY` then `version: u16` (currently 1). Files without the header are legacy
+unversioned logs and are rejected by the decoder, as are other versions. A
+file with only the header, or an empty file, decodes to zero records. There
+is no padding, record count, or checksum.
+
+Every record starts with `tag: u8`, then an engine sequence number (`u64`,
+starting at 0 and incrementing by one per published event), then a UNIX
+wall-clock timestamp in nanoseconds (`u128`). Record sizes include this
+25-byte prefix.
 
 | Tag | Event | Payload in wire order | Total bytes |
 | --- | --- | --- | ---: |
-| 1 | New | id u64, side u8 (0 buy / 1 sell), price i64, quantity u64 | 42 |
-| 2 | Trade | maker_id u64, taker_id u64, price i64, quantity u64 | 49 |
-| 3 | Cancel | order_id u64 | 25 |
-| 4 | Amend (reserved) | order_id u64, has_price u8, price i64, has_quantity u8, quantity u64 | 43 |
+| 1 | New | id u64, side u8 (0 buy / 1 sell), price i64, quantity u64 | 50 |
+| 2 | Trade | maker_id u64, taker_id u64, price i64, quantity u64 | 57 |
+| 3 | Cancel | order_id u64 | 33 |
+| 4 | Amend (reserved) | order_id u64, has_price u8, price i64, has_quantity u8, quantity u64 | 51 |
 
 Amend presence bytes are 0 or 1. Absent values occupy their full field width and
 are encoded as zero. The engine does not emit Amend. Console output is readable
-text; file output is binary. Existing bytes must retain this interpretation. A
-future replay implementation must introduce an explicit version/header and reject
-unsupported versions rather than silently reinterpret these legacy files.
+text; file output is binary.
 
 ## Ownership, completion, and errors
 
@@ -61,9 +66,18 @@ mmap output may retain unused capacity. Channels are unbounded, so a slow observ
 can consume growing memory. Exclusive access to mmap files is required: another
 process/handle must not modify or truncate a mapped backing file.
 
-## Next contract
+## Verified replay
 
-Verified replay requires a versioned fallible decoder, engine sequence numbers,
-command/output separation, and deterministic snapshots with a stable digest.
-Amend priority rules should be implemented and replay-tested after that contract.
-These extensions are intentionally separate from the current resume claims.
+The version 1 format supports verified replay (`src/replay.rs`). The decoder
+is fallible: it rejects legacy files, unsupported versions, truncated records,
+unknown tags, invalid sides and prices, and sequence gaps. Replay re-executes
+the logged commands (New, Cancel) against a fresh book; logged trades are
+outputs, checked against the trades replay produces rather than re-applied.
+The rebuilt book is compared with the live book through `OrderBook::digest`,
+an FNV-1a hash over resting orders in canonical order (bids then asks, each
+in ascending price and FIFO queue order). `replay::verify` performs the whole
+check and reports a digest mismatch as an error.
+
+Amend priority rules should be implemented and replay-tested after this
+contract. These extensions are intentionally separate from the current resume
+claims.

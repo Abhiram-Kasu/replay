@@ -16,7 +16,7 @@ batch timing estimates, not per-order p50/p99 latency.
 
 Each iteration submits 10,000 deterministic crossing pairs: one sell and one buy
 at 100 ticks, one lot each, with unique IDs. It produces 20,000 New events and
-10,000 Trades (1,330,000 binary bytes). The no-observer case is the matching
+10,000 Trades (1,570,006 binary bytes). The no-observer case is the matching
 baseline. Throughput is **crossing pairs per second**, each with one execution;
 orders/sec is twice that value, and event records/sec is three times that value.
 

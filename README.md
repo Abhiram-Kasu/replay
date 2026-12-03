@@ -1,8 +1,9 @@
 # replay
 
 A single-instrument Rust limit order book with deterministic price-time matching,
-asynchronous observers, and Criterion benchmarks. Prices use integer ticks;
-quantities use integer lots. The memory-mapped observer uses **memmap2**.
+asynchronous observers, verified event-log replay, and Criterion benchmarks.
+Prices use integer ticks; quantities use integer lots. The memory-mapped observer
+uses **memmap2**.
 
 ```bash
 cargo run -- /tmp/replay-demo
@@ -11,7 +12,7 @@ cargo run -- /tmp/replay-demo
 The demo submits two asks and a crossing buy, checks FIFO fills and cancellation,
 and confirms an empty final book. It sends the same six events to console,
 buffered-file, and memory-mapped observers, drains the workers, and verifies that
-the binary files match (249 bytes). It overwrites `buffered_writer.log` and
+the binary files match (303 bytes). It overwrites `buffered_writer.log` and
 `mmap_file_log.log` in the chosen directory; without an argument, it uses `.`.
 
 ## Matching rules
@@ -71,8 +72,8 @@ On macOS, `./scripts/profile_mmap.sh` records the mmap workload in Instruments.
 
 ## Scope
 
-The two implemented features are the deterministic matching engine and benchmarked
-observer pipeline. Despite the project name, decoding and verified event-log replay
-are future work. Amend is reserved in the binary format but has no engine operation.
-There are no instruments, trading sessions, fees, latency model, venue protocols,
-or production durability guarantees.
+The implemented features are the deterministic matching engine, the benchmarked
+observer pipeline, and verified event-log replay over the versioned binary log.
+Amend is reserved in the binary format but has no engine operation. There are no
+instruments, trading sessions, fees, latency model, venue protocols, or production
+durability guarantees.
