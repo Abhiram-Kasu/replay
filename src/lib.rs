@@ -4,6 +4,7 @@
 //! is intentional: floating-point values are unsuitable for matching rules
 //! because equal-looking decimal values may compare differently in binary.
 pub mod observe;
+pub mod replay;
 mod worker;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -12,6 +13,7 @@ use std::{
 
 use crate::observe::Event;
 use crate::observe::Observer;
+use crate::observe::TimedEvent;
 
 pub type OrderId = u64;
 pub type Price = NonZero<i64>;
@@ -108,6 +110,7 @@ struct RestingOrder {
 pub struct OrderBook {
     observer: Option<Box<dyn Observer>>,
     observer_failure: Option<String>,
+    next_sequence: u64,
     bids: BTreeMap<Price, PriceLevel>,
     asks: BTreeMap<Price, PriceLevel>,
     resting_orders: BTreeMap<OrderId, RestingOrder>,
@@ -131,6 +134,7 @@ impl std::fmt::Debug for OrderBook {
             .field("asks", &self.asks)
             .field("resting_orders", &self.resting_orders)
             .field("seen_order_ids", &self.seen_order_ids)
+            .field("next_sequence", &self.next_sequence)
             .finish()
     }
 }
@@ -264,8 +268,10 @@ impl OrderBook {
     }
 
     fn publish(&mut self, event: Event) -> Result<(), BookError> {
+        let timed = TimedEvent::sequenced(event, self.next_sequence);
+        self.next_sequence += 1;
         if let Some(observer) = &mut self.observer
-            && let Err(error) = observer.log(&event.into())
+            && let Err(error) = observer.log(&timed)
         {
             let message = error.to_string();
             self.observer_failure = Some(message.clone());
@@ -288,6 +294,25 @@ impl OrderBook {
 
     pub fn resting_order_count(&self) -> usize {
         self.resting_orders.len()
+    }
+
+    /// Stable digest of resting state, for verifying a replayed book matches
+    /// the live one. FNV-1a over resting orders in canonical order: bids then
+    /// asks, each in ascending price and FIFO queue order.
+    pub fn digest(&self) -> u64 {
+        let mut hash = 0xcbf29ce484222325_u64;
+        for (side, levels) in [(Side::Buy, &self.bids), (Side::Sell, &self.asks)] {
+            for (price, level) in levels {
+                for id in &level.queue {
+                    let order = &self.resting_orders[id];
+                    hash = mix_u64(hash, *id);
+                    hash = mix_u64(hash, side as u64);
+                    hash = mix_u64(hash, price.get() as u64);
+                    hash = mix_u64(hash, order.remaining);
+                }
+            }
+        }
+        hash
     }
 
     fn rest(&mut self, order: RestingOrder, id: OrderId) {
@@ -395,6 +420,14 @@ impl OrderBook {
             order_count: level.queue.len(),
         }
     }
+}
+
+fn mix_u64(mut hash: u64, value: u64) -> u64 {
+    for byte in value.to_le_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 #[cfg(test)]

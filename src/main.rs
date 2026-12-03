@@ -74,7 +74,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     book.finish()?;
     let bytes = fs::read(&buffered_path)?;
     assert_eq!(bytes, fs::read(&mmap_path)?);
-    assert_eq!(bytes.len(), 249);
+    assert_eq!(bytes.len(), 303);
     println!("Verified: FIFO fills [1:5, 2:1], cancelled 2 lots, final book empty.");
     println!(
         "Both binary logs match: 6 events, {} bytes in {}",

@@ -10,7 +10,7 @@ use memmap2::{MmapMut, MmapOptions};
 
 use crate::worker::Worker;
 use crate::{LimitOrder, Price, Trade};
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Event {
     New(LimitOrder),
     Trade(Trade),
@@ -23,25 +23,43 @@ pub enum Event {
         new_quantity: Option<u64>,
     },
 }
+/// Versioned log format: every file starts with this header, then records.
+pub const LOG_MAGIC: &[u8; 4] = b"RPLY";
+pub const LOG_VERSION: u16 = 1;
+pub const LOG_HEADER_LEN: usize = 6;
+
+pub fn log_header() -> [u8; LOG_HEADER_LEN] {
+    let mut header = [0; LOG_HEADER_LEN];
+    header[..4].copy_from_slice(LOG_MAGIC);
+    header[4..].copy_from_slice(&LOG_VERSION.to_le_bytes());
+    header
+}
+
 impl From<Event> for TimedEvent {
     fn from(event: Event) -> Self {
-        TimedEvent {
+        Self::sequenced(event, 0)
+    }
+}
+#[derive(Clone, Copy)]
+pub struct TimedEvent {
+    event: Event,
+    sequence: u64,
+    time: u128,
+}
+
+impl TimedEvent {
+    const MAX_BINARY_LEN: usize = 57;
+
+    pub fn sequenced(event: Event, sequence: u64) -> Self {
+        Self {
             event,
+            sequence,
             time: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("Failed to get current time")
                 .as_nanos(),
         }
     }
-}
-#[derive(Clone, Copy)]
-pub struct TimedEvent {
-    event: Event,
-    time: u128,
-}
-
-impl TimedEvent {
-    const MAX_BINARY_LEN: usize = 49;
 
     pub fn event(&self) -> Event {
         self.event
@@ -49,10 +67,10 @@ impl TimedEvent {
 
     fn binary_len(&self) -> usize {
         match self.event {
-            Event::New(_) => 42,
-            Event::Trade(_) => 49,
-            Event::Cancel { .. } => 25,
-            Event::Amend { .. } => 43,
+            Event::New(_) => 50,
+            Event::Trade(_) => 57,
+            Event::Cancel { .. } => 33,
+            Event::Amend { .. } => 51,
         }
     }
 
@@ -67,6 +85,7 @@ impl TimedEvent {
         match self.event {
             Event::New(order) => {
                 writer.u8(1);
+                writer.u64(self.sequence);
                 writer.u128(self.time);
                 writer.u64(order.id);
                 writer.u8(match order.side {
@@ -78,6 +97,7 @@ impl TimedEvent {
             }
             Event::Trade(trade) => {
                 writer.u8(2);
+                writer.u64(self.sequence);
                 writer.u128(self.time);
                 writer.u64(trade.maker_id);
                 writer.u64(trade.taker_id);
@@ -86,6 +106,7 @@ impl TimedEvent {
             }
             Event::Cancel { order_id } => {
                 writer.u8(3);
+                writer.u64(self.sequence);
                 writer.u128(self.time);
                 writer.u64(order_id);
             }
@@ -95,6 +116,7 @@ impl TimedEvent {
                 new_quantity,
             } => {
                 writer.u8(4);
+                writer.u64(self.sequence);
                 writer.u128(self.time);
                 writer.u64(order_id);
                 writer.u8(u8::from(new_price.is_some()));
@@ -227,18 +249,30 @@ pub struct BufferedFileObserver {
     worker: Worker<TimedEvent>,
 }
 
+struct BufferedFileState {
+    writer: BufWriter<File>,
+    header_written: bool,
+}
+
 impl BufferedFileObserver {
     pub const DEFAULT_BUFFER_SIZE: usize = 8 * 1024;
     pub fn with_capacity(file: File, buffer_size: usize) -> Self {
-        let buf_writer = BufWriter::with_capacity(buffer_size, file);
+        let state = BufferedFileState {
+            writer: BufWriter::with_capacity(buffer_size, file),
+            header_written: false,
+        };
         let mut output = [0; TimedEvent::MAX_BINARY_LEN];
         let worker = Worker::with_state(
-            buf_writer,
-            move |writer, event: TimedEvent| {
+            state,
+            move |state, event: TimedEvent| {
+                if !state.header_written {
+                    state.writer.write_all(&log_header())?;
+                    state.header_written = true;
+                }
                 let len = event.encode_into(&mut output);
-                writer.write_all(&output[..len])
+                state.writer.write_all(&output[..len])
             },
-            Write::flush,
+            |state| state.writer.flush(),
         );
 
         Self { worker }
@@ -344,12 +378,17 @@ impl MemoryMappedFileObserver {
             state,
             |st, event: TimedEvent| {
                 let len = event.binary_len();
+                let header = if st.offset == 0 { LOG_HEADER_LEN } else { 0 };
                 let required_size = st
                     .offset
-                    .checked_add(len)
+                    .checked_add(header)
+                    .and_then(|offset| offset.checked_add(len))
                     .ok_or_else(|| io::Error::other("memory-mapped log size overflow"))?;
                 st.ensure_capacity(required_size)?;
-                event.encode_into(&mut st.mmap[st.offset..required_size]);
+                if header > 0 {
+                    st.mmap[st.offset..st.offset + LOG_HEADER_LEN].copy_from_slice(&log_header());
+                }
+                event.encode_into(&mut st.mmap[st.offset + header..required_size]);
                 st.offset = required_size;
                 Ok(())
             },
@@ -429,10 +468,16 @@ mod tests {
                 new_quantity: Some(4),
             },
         ];
-        let mut expected = Vec::new();
+        let mut expected = log_header().to_vec();
+        let mut sequence = 0;
         for time in 0..1000 {
             for event in events {
-                let event = TimedEvent { event, time };
+                let event = TimedEvent {
+                    event,
+                    sequence,
+                    time,
+                };
+                sequence += 1;
                 buffered.log(&event).unwrap();
                 mmap.log(&event).unwrap();
                 let mut output = [0; TimedEvent::MAX_BINARY_LEN];
@@ -459,6 +504,7 @@ mod tests {
     fn binary_records_have_stable_tags_and_little_endian_fields() {
         let event = TimedEvent {
             time: 5,
+            sequence: 3,
             event: Event::New(LimitOrder {
                 id: 9,
                 side: Side::Sell,
@@ -467,14 +513,15 @@ mod tests {
             }),
         };
         let mut output = [0; TimedEvent::MAX_BINARY_LEN];
-        assert_eq!(event.encode_into(&mut output), 42);
+        assert_eq!(event.encode_into(&mut output), 50);
         let mut expected = vec![1];
+        expected.extend_from_slice(&3_u64.to_le_bytes());
         expected.extend_from_slice(&5_u128.to_le_bytes());
         expected.extend_from_slice(&9_u64.to_le_bytes());
         expected.push(1);
         expected.extend_from_slice(&123_i64.to_le_bytes());
         expected.extend_from_slice(&7_u64.to_le_bytes());
-        assert_eq!(&output[..42], expected);
+        assert_eq!(&output[..50], expected);
     }
 
     #[test]
@@ -534,8 +581,8 @@ mod tests {
         }
 
         let contents = fs::read(&path).unwrap();
-        assert_eq!(contents.len(), 42);
-        assert_eq!(contents[0], 1);
+        assert_eq!(contents.len(), 56);
+        assert_eq!(&contents[..4], LOG_MAGIC);
         assert!(fs::metadata(&path).unwrap().len() > 16);
         fs::remove_file(path).unwrap();
     }
