@@ -5,6 +5,8 @@ asynchronous observers, verified event-log replay, and Criterion benchmarks.
 Prices use integer ticks; quantities use integer lots. The memory-mapped observer
 uses **memmap2**.
 
+[Explore the demo source](https://syrup.abhiram-kasu.workers.dev/r/replay).
+
 ```bash
 cargo run -- /tmp/replay-demo
 ```
