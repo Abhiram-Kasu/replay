@@ -24,9 +24,20 @@ pub enum Event {
     },
 }
 /// Versioned log format: every file starts with this header, then records.
+/// Version 2 appends a 4-byte FNV-1a checksum to each record.
 pub const LOG_MAGIC: &[u8; 4] = b"RPLY";
-pub const LOG_VERSION: u16 = 1;
+pub const LOG_VERSION: u16 = 2;
 pub const LOG_HEADER_LEN: usize = 6;
+
+/// FNV-1a 32-bit checksum over a record's bytes, stored after each record.
+pub fn record_checksum(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c9dc5_u32;
+    for &byte in bytes {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x01000193);
+    }
+    hash
+}
 
 pub fn log_header() -> [u8; LOG_HEADER_LEN] {
     let mut header = [0; LOG_HEADER_LEN];
@@ -48,7 +59,7 @@ pub struct TimedEvent {
 }
 
 impl TimedEvent {
-    const MAX_BINARY_LEN: usize = 57;
+    const MAX_BINARY_LEN: usize = 61;
 
     pub fn sequenced(event: Event, sequence: u64) -> Self {
         Self {
@@ -67,10 +78,10 @@ impl TimedEvent {
 
     fn binary_len(&self) -> usize {
         match self.event {
-            Event::New(_) => 50,
-            Event::Trade(_) => 57,
-            Event::Cancel { .. } => 33,
-            Event::Amend { .. } => 51,
+            Event::New(_) => 54,
+            Event::Trade(_) => 61,
+            Event::Cancel { .. } => 37,
+            Event::Amend { .. } => 55,
         }
     }
 
@@ -80,52 +91,58 @@ impl TimedEvent {
     /// `u128` timestamp. New-order, trade, and cancel payloads then contain their
     /// fields in declaration order. Amend records use presence bytes followed by
     /// fixed-width price and quantity fields, so their records are fixed-size too.
+    /// A 4-byte FNV-1a checksum over the record bytes closes each record.
     fn encode_into(&self, output: &mut [u8]) -> usize {
-        let mut writer = BinaryWriter::new(output);
-        match self.event {
-            Event::New(order) => {
-                writer.u8(1);
-                writer.u64(self.sequence);
-                writer.u128(self.time);
-                writer.u64(order.id);
-                writer.u8(match order.side {
-                    crate::Side::Buy => 0,
-                    crate::Side::Sell => 1,
-                });
-                writer.i64(order.price.get());
-                writer.u64(order.quantity);
+        let len = {
+            let mut writer = BinaryWriter::new(output);
+            match self.event {
+                Event::New(order) => {
+                    writer.u8(1);
+                    writer.u64(self.sequence);
+                    writer.u128(self.time);
+                    writer.u64(order.id);
+                    writer.u8(match order.side {
+                        crate::Side::Buy => 0,
+                        crate::Side::Sell => 1,
+                    });
+                    writer.i64(order.price.get());
+                    writer.u64(order.quantity);
+                }
+                Event::Trade(trade) => {
+                    writer.u8(2);
+                    writer.u64(self.sequence);
+                    writer.u128(self.time);
+                    writer.u64(trade.maker_id);
+                    writer.u64(trade.taker_id);
+                    writer.i64(trade.price.get());
+                    writer.u64(trade.quantity);
+                }
+                Event::Cancel { order_id } => {
+                    writer.u8(3);
+                    writer.u64(self.sequence);
+                    writer.u128(self.time);
+                    writer.u64(order_id);
+                }
+                Event::Amend {
+                    order_id,
+                    new_price,
+                    new_quantity,
+                } => {
+                    writer.u8(4);
+                    writer.u64(self.sequence);
+                    writer.u128(self.time);
+                    writer.u64(order_id);
+                    writer.u8(u8::from(new_price.is_some()));
+                    writer.i64(new_price.map_or(0, Price::get));
+                    writer.u8(u8::from(new_quantity.is_some()));
+                    writer.u64(new_quantity.unwrap_or(0));
+                }
             }
-            Event::Trade(trade) => {
-                writer.u8(2);
-                writer.u64(self.sequence);
-                writer.u128(self.time);
-                writer.u64(trade.maker_id);
-                writer.u64(trade.taker_id);
-                writer.i64(trade.price.get());
-                writer.u64(trade.quantity);
-            }
-            Event::Cancel { order_id } => {
-                writer.u8(3);
-                writer.u64(self.sequence);
-                writer.u128(self.time);
-                writer.u64(order_id);
-            }
-            Event::Amend {
-                order_id,
-                new_price,
-                new_quantity,
-            } => {
-                writer.u8(4);
-                writer.u64(self.sequence);
-                writer.u128(self.time);
-                writer.u64(order_id);
-                writer.u8(u8::from(new_price.is_some()));
-                writer.i64(new_price.map_or(0, Price::get));
-                writer.u8(u8::from(new_quantity.is_some()));
-                writer.u64(new_quantity.unwrap_or(0));
-            }
-        }
-        writer.len()
+            writer.len()
+        };
+        let checksum = record_checksum(&output[..len]);
+        output[len..len + 4].copy_from_slice(&checksum.to_le_bytes());
+        len + 4
     }
 }
 
@@ -513,7 +530,7 @@ mod tests {
             }),
         };
         let mut output = [0; TimedEvent::MAX_BINARY_LEN];
-        assert_eq!(event.encode_into(&mut output), 50);
+        assert_eq!(event.encode_into(&mut output), 54);
         let mut expected = vec![1];
         expected.extend_from_slice(&3_u64.to_le_bytes());
         expected.extend_from_slice(&5_u128.to_le_bytes());
@@ -521,7 +538,8 @@ mod tests {
         expected.push(1);
         expected.extend_from_slice(&123_i64.to_le_bytes());
         expected.extend_from_slice(&7_u64.to_le_bytes());
-        assert_eq!(&output[..50], expected);
+        expected.extend_from_slice(&record_checksum(&expected).to_le_bytes());
+        assert_eq!(&output[..54], expected);
     }
 
     #[test]
@@ -581,7 +599,7 @@ mod tests {
         }
 
         let contents = fs::read(&path).unwrap();
-        assert_eq!(contents.len(), 56);
+        assert_eq!(contents.len(), 60);
         assert_eq!(&contents[..4], LOG_MAGIC);
         assert!(fs::metadata(&path).unwrap().len() > 16);
         fs::remove_file(path).unwrap();

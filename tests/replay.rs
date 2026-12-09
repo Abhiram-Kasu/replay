@@ -6,7 +6,7 @@ use std::{
 
 use replay::{
     Level, LimitOrder, OrderBook, Side,
-    observe::{BufferedFileObserver, Event, log_header},
+    observe::{BufferedFileObserver, Event, log_header, record_checksum},
     replay::{Record, ReplayError, decode, replay as replay_log, verify},
 };
 
@@ -56,6 +56,7 @@ fn scripted_session() -> (Vec<u8>, u64, Option<Level>, Option<Level>, usize) {
 fn encode(records: &[Record]) -> Vec<u8> {
     let mut bytes = log_header().to_vec();
     for record in records {
+        let start = bytes.len();
         bytes.push(match record.event {
             Event::New(_) => 1,
             Event::Trade(_) => 2,
@@ -95,6 +96,7 @@ fn encode(records: &[Record]) -> Vec<u8> {
                 bytes.extend_from_slice(&new_quantity.unwrap_or(0).to_le_bytes());
             }
         }
+        bytes.extend_from_slice(&record_checksum(&bytes[start..]).to_le_bytes());
     }
     bytes
 }

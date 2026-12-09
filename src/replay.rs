@@ -9,7 +9,7 @@ use std::io;
 
 use crate::{
     BookError, LimitOrder, OrderBook, Price, Trade,
-    observe::{Event, LOG_HEADER_LEN, LOG_MAGIC, LOG_VERSION},
+    observe::{Event, LOG_HEADER_LEN, LOG_MAGIC, LOG_VERSION, record_checksum},
 };
 
 /// One decoded log record: engine sequence, wall-clock timestamp, event.
@@ -29,6 +29,7 @@ pub enum ReplayError {
     InvalidTag(u8),
     InvalidSide(u8),
     NonPositivePrice,
+    ChecksumMismatch { sequence: u64 },
     SequenceGap { expected: u64, found: u64 },
     UnexpectedTrade(Trade),
     TradeMismatch { expected: Trade, found: Trade },
@@ -53,6 +54,10 @@ impl std::fmt::Display for ReplayError {
             Self::InvalidTag(tag) => write!(f, "unknown record tag {tag}"),
             Self::InvalidSide(side) => write!(f, "unknown side {side}"),
             Self::NonPositivePrice => write!(f, "record price must be positive"),
+            Self::ChecksumMismatch { sequence } => write!(
+                f,
+                "record {sequence} failed its checksum; the log is corrupted"
+            ),
             Self::SequenceGap { expected, found } => {
                 write!(f, "sequence gap: expected record {expected}, found {found}")
             }
@@ -203,6 +208,10 @@ impl<'a> Cursor<'a> {
         Ok(self.bytes(1)?[0])
     }
 
+    fn u32(&mut self) -> Result<u32, ReplayError> {
+        Ok(u32::from_le_bytes(self.bytes(4)?.try_into().unwrap()))
+    }
+
     fn u64(&mut self) -> Result<u64, ReplayError> {
         Ok(u64::from_le_bytes(self.bytes(8)?.try_into().unwrap()))
     }
@@ -221,6 +230,7 @@ impl<'a> Cursor<'a> {
     }
 
     fn record(&mut self, expected_sequence: u64) -> Result<Record, ReplayError> {
+        let start = self.offset;
         let tag = self.u8()?;
         let sequence = self.u64()?;
         if sequence != expected_sequence {
@@ -281,6 +291,10 @@ impl<'a> Cursor<'a> {
             }
             tag => return Err(ReplayError::InvalidTag(tag)),
         };
+        let stored = self.u32()?;
+        if record_checksum(&self.data[start..self.offset - 4]) != stored {
+            return Err(ReplayError::ChecksumMismatch { sequence });
+        }
         Ok(Record {
             sequence,
             time,
@@ -305,6 +319,7 @@ mod tests {
         bytes.extend_from_slice(&sequence.to_le_bytes());
         bytes.extend_from_slice(&0_u128.to_le_bytes());
         bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(&record_checksum(&bytes).to_le_bytes());
         bytes
     }
 
@@ -325,7 +340,7 @@ mod tests {
     }
 
     fn log(records: Vec<Vec<u8>>) -> Vec<u8> {
-        let mut bytes = header(1);
+        let mut bytes = header(2);
         for record in records {
             bytes.extend(record);
         }
@@ -339,7 +354,7 @@ mod tests {
 
     #[test]
     fn header_only_decodes_to_no_records() {
-        assert!(decode(&header(1)).unwrap().is_empty());
+        assert!(decode(&header(2)).unwrap().is_empty());
     }
 
     #[test]
@@ -351,8 +366,12 @@ mod tests {
     #[test]
     fn unsupported_version_is_rejected() {
         assert!(matches!(
-            decode(&header(2)),
-            Err(ReplayError::UnsupportedVersion(2))
+            decode(&header(1)),
+            Err(ReplayError::UnsupportedVersion(1))
+        ));
+        assert!(matches!(
+            decode(&header(3)),
+            Err(ReplayError::UnsupportedVersion(3))
         ));
     }
 
@@ -385,6 +404,41 @@ mod tests {
                 expected: 1,
                 found: 2
             })
+        ));
+    }
+
+    #[test]
+    fn flipped_field_bytes_fail_the_checksum() {
+        let log = log(vec![record(1, 0, &new_payload(1, 0, 100, 5))]);
+        // New record: tag(1) + sequence(8) + time(16) + id(8) + side(1)
+        // + price(8) + quantity(8), after the 6-byte header.
+        for (offset, field) in [(6 + 25, "id"), (6 + 34, "price"), (6 + 42, "quantity")] {
+            let mut corrupted = log.clone();
+            corrupted[offset] ^= 0xff;
+            assert!(
+                matches!(
+                    decode(&corrupted),
+                    Err(ReplayError::ChecksumMismatch { sequence: 0 })
+                ),
+                "flipped {field} byte must fail the checksum"
+            );
+        }
+    }
+
+    #[test]
+    fn flipped_trade_price_fails_the_checksum() {
+        let log = log(vec![
+            record(1, 0, &new_payload(1, 1, 100, 2)),
+            record(1, 1, &new_payload(2, 0, 100, 1)),
+            record(2, 2, &trade_payload(1, 2, 100, 1)),
+        ]);
+        // Trade record starts after two 54-byte New records; its price sits
+        // 41 bytes into the record (tag + sequence + time + maker + taker).
+        let mut corrupted = log.clone();
+        corrupted[6 + 54 + 54 + 41] ^= 0xff;
+        assert!(matches!(
+            decode(&corrupted),
+            Err(ReplayError::ChecksumMismatch { sequence: 2 })
         ));
     }
 
