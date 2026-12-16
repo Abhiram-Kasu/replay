@@ -2,6 +2,15 @@ use std::io;
 use std::sync::mpsc::{Sender, channel};
 use std::thread::{JoinHandle, spawn};
 
+fn panic_error(payload: &(dyn std::any::Any + Send)) -> io::Error {
+    let message = payload
+        .downcast_ref::<&'static str>()
+        .map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string());
+    io::Error::other(format!("observer worker panicked: {message}"))
+}
+
 pub(crate) struct Worker<T: Send + 'static> {
     sender: Option<Sender<T>>,
     thread: Option<JoinHandle<io::Result<()>>>,
@@ -24,11 +33,21 @@ impl<T: Send + 'static> Worker<T> {
     {
         let (sender, receiver) = channel::<T>();
         let thread = spawn(move || {
-            let result = receiver
-                .iter()
-                .try_for_each(|item| process(&mut state, item));
-            // Always attempt finalization, preserving the first write failure.
-            let completion = complete(&mut state);
+            // catch panics so finalization always runs; a panicking
+            // process must not leave e.g. the mmap log grown with
+            // trailing zeros
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                receiver
+                    .iter()
+                    .try_for_each(|item| process(&mut state, item))
+            }))
+            .unwrap_or_else(|payload| Err(panic_error(&*payload)));
+            // Always attempt finalization, preserving the first failure.
+            let completion =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    complete(&mut state)
+                }))
+                .unwrap_or_else(|payload| Err(panic_error(&*payload)));
             result.and(completion)
         });
         Self {
@@ -101,6 +120,24 @@ mod tests {
         assert!(finalized.load(Ordering::Relaxed));
         assert_eq!(worker.shutdown().unwrap_err().to_string(), "write failed");
         assert!(worker.send(()).is_err());
+    }
+
+    #[test]
+    fn panic_still_finalizes_and_reports_message() {
+        let finalized = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&finalized);
+        let mut worker = Worker::with_state(
+            (),
+            |_, _: ()| panic!("disk on fire"),
+            move |_| {
+                flag.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        worker.send(()).unwrap();
+        let error = worker.shutdown().unwrap_err();
+        assert!(error.to_string().contains("disk on fire"), "{error}");
+        assert!(finalized.load(Ordering::Relaxed));
     }
 
     #[test]
