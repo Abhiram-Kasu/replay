@@ -44,10 +44,8 @@ impl<T: Send + 'static> Worker<T> {
             .unwrap_or_else(|payload| Err(panic_error(&*payload)));
             // Always attempt finalization, preserving the first failure.
             let completion =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    complete(&mut state)
-                }))
-                .unwrap_or_else(|payload| Err(panic_error(&*payload)));
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| complete(&mut state)))
+                    .unwrap_or_else(|payload| Err(panic_error(&*payload)));
             result.and(completion)
         });
         Self {
