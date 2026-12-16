@@ -581,6 +581,13 @@ mod tests {
     }
 
     #[test]
+    fn order_book_is_send() {
+        fn assert_send<T: Send>() {}
+        assert_send::<OrderBook>();
+        assert_send::<observe::MultiObserver<2>>();
+    }
+
+    #[test]
     fn rejects_invalid_or_reused_ids() {
         let mut book = OrderBook::new();
         assert_eq!(

@@ -189,7 +189,8 @@ impl Display for TimedEvent {
     }
 }
 
-pub trait Observer {
+// Send so an OrderBook can move to a dedicated matching thread
+pub trait Observer: Send {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>>;
 
     /// Close the observer, drain queued events and report write/flush failures.
