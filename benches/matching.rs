@@ -59,6 +59,28 @@ fn matching_benchmarks(c: &mut Criterion) {
             );
         });
     }
+    group.bench_function("sweep_10000_asks_100_levels_submit_into", |b| {
+        let mut trades = Vec::new();
+        b.iter_batched(
+            || resting_book(Side::Sell),
+            |mut book| {
+                trades.clear();
+                book.submit_into(
+                    LimitOrder {
+                        id: ORDERS + 1,
+                        side: Side::Buy,
+                        price: NonZero::new(199).unwrap(),
+                        quantity: ORDERS,
+                    },
+                    &mut trades,
+                )
+                .unwrap();
+                black_box(&trades);
+                book
+            },
+            BatchSize::SmallInput,
+        );
+    });
     group.finish();
 }
 

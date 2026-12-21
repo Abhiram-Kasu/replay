@@ -153,6 +153,19 @@ impl OrderBook {
     /// Submit a limit order, immediately matching any executable quantity.
     /// Returns fills in their exact matching order.
     pub fn submit(&mut self, order: LimitOrder) -> Result<Vec<Trade>, BookError> {
+        let mut trades = Vec::new();
+        self.submit_into(order, &mut trades)?;
+        Ok(trades)
+    }
+
+    /// Like [`submit`](Self::submit), but appends fills to `trades` instead
+    /// of allocating a new vector. The buffer is not cleared first; the
+    /// caller owns clearing it between orders to reuse its capacity.
+    pub fn submit_into(
+        &mut self,
+        order: LimitOrder,
+        trades: &mut Vec<Trade>,
+    ) -> Result<(), BookError> {
         self.check_observer()?;
         if order.price.get() <= 0 {
             return Err(BookError::NonPositivePrice);
@@ -165,7 +178,7 @@ impl OrderBook {
         }
 
         let mut remaining = order.quantity;
-        let mut trades = Vec::new();
+        let first_fill = trades.len();
 
         self.publish(Event::New(order))?;
 
@@ -180,7 +193,7 @@ impl OrderBook {
                         // Too high
                         break;
                     }
-                    self.match_ask(order.id, best_ask, &mut remaining, &mut trades);
+                    self.match_ask(order.id, best_ask, &mut remaining, trades);
                 }
             }
             Side::Sell => {
@@ -191,7 +204,7 @@ impl OrderBook {
                     if best_bid < order.price {
                         break;
                     }
-                    self.match_bid(order.id, best_bid, &mut remaining, &mut trades);
+                    self.match_bid(order.id, best_bid, &mut remaining, trades);
                 }
             }
         }
@@ -207,11 +220,11 @@ impl OrderBook {
             );
         }
 
-        for trade in &trades {
-            self.publish(Event::Trade(*trade))?;
+        for trade in trades[first_fill..].iter().copied() {
+            self.publish(Event::Trade(trade))?;
         }
 
-        Ok(trades)
+        Ok(())
     }
 
     /// Remove the unfilled portion of a resting order.
@@ -473,6 +486,63 @@ mod tests {
         assert!(matches!(events[2], Event::Trade(trade)
             if trade.maker_id == 1 && trade.taker_id == 2 && trade.quantity == 1));
         assert!(matches!(events[3], Event::Cancel { order_id: 1 }));
+    }
+
+    #[test]
+    fn submit_into_appends_same_fills_as_submit() {
+        let price = NonZero::new(100).unwrap();
+        let mut expected_book = OrderBook::new();
+        expected_book
+            .submit(order(1, Side::Sell, price, 5))
+            .unwrap();
+        let expected = expected_book.submit(order(2, Side::Buy, price, 3)).unwrap();
+
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, price, 5)).unwrap();
+        let mut trades = Vec::with_capacity(4);
+        book.submit_into(order(2, Side::Buy, price, 3), &mut trades)
+            .unwrap();
+
+        assert_eq!(trades, expected);
+    }
+
+    #[test]
+    fn submit_into_no_fill_leaves_buffer_unchanged() {
+        let price = NonZero::new(100).unwrap();
+        let mut book = OrderBook::new();
+        let mut trades = vec![Trade {
+            maker_id: 9,
+            taker_id: 8,
+            price,
+            quantity: 1,
+        }];
+
+        book.submit_into(order(1, Side::Buy, price, 2), &mut trades)
+            .unwrap();
+
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].maker_id, 9);
+    }
+
+    #[test]
+    fn submit_into_buffer_reused_across_orders() {
+        let price = NonZero::new(100).unwrap();
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, price, 5)).unwrap();
+
+        let mut trades = Vec::new();
+        book.submit_into(order(2, Side::Buy, price, 2), &mut trades)
+            .unwrap();
+        let capacity = trades.capacity();
+        assert_eq!(trades.len(), 1);
+
+        // Append semantics: caller clears, capacity is kept.
+        trades.clear();
+        book.submit_into(order(3, Side::Buy, price, 3), &mut trades)
+            .unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].taker_id, 3);
+        assert_eq!(trades.capacity(), capacity);
     }
 
     #[test]
