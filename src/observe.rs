@@ -336,11 +336,15 @@ impl Observer for MemoryMappedFileObserver {
     }
 
     fn finish(&mut self) -> Result<(), Box<dyn Error>> {
-        self.worker.shutdown()?;
-        self.file.set_len(
+        // always truncate to the logical length, even if the worker
+        // errored; the first error wins
+        let shutdown = self.worker.shutdown();
+        let truncate = self.file.set_len(
             self.total_file_size
                 .load(std::sync::atomic::Ordering::Acquire) as u64,
-        )?;
+        );
+        shutdown?;
+        truncate?;
         Ok(())
     }
 }
@@ -411,10 +415,11 @@ impl MemoryMappedFileObserver {
                 Ok(())
             },
             |st| {
-                st.mmap.flush()?;
+                // record the logical length before flushing, so a flush
+                // failure still truncates to it instead of zero
                 st.total_file_size
                     .store(st.offset, std::sync::atomic::Ordering::Release);
-                Ok(())
+                st.mmap.flush()
             },
         );
         Ok(Self {
@@ -603,6 +608,104 @@ mod tests {
         assert_eq!(contents.len(), 60);
         assert_eq!(&contents[..4], LOG_MAGIC);
         assert!(fs::metadata(&path).unwrap().len() > 16);
+        fs::remove_file(path).unwrap();
+    }
+
+    // an observer whose worker fails, over a file grown past the
+    // logical length, as ensure_capacity leaves it mid-stream
+    fn failing_mmap_observer(
+        label: &str,
+        worker: Worker<TimedEvent>,
+    ) -> (std::path::PathBuf, MemoryMappedFileObserver) {
+        let path = temp_path(label);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.set_len(4096).unwrap();
+        let observer = MemoryMappedFileObserver {
+            worker,
+            file,
+            total_file_size: Arc::new(AtomicUsize::new(60)),
+        };
+        (path, observer)
+    }
+
+    #[test]
+    fn mmap_finish_truncates_after_worker_error() {
+        let worker = Worker::with_state(
+            (),
+            |_, _: TimedEvent| Err(io::Error::other("write failed")),
+            |_| Ok(()),
+        );
+        let (path, mut observer) = failing_mmap_observer("mmap-worker-error", worker);
+        observer.log(&Event::Cancel { order_id: 1 }.into()).unwrap();
+        let error = observer.finish().unwrap_err();
+        assert_eq!(error.to_string(), "write failed");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 60);
+        // repeated finish and Drop retry the cached failure but stay truncated
+        assert!(observer.finish().is_err());
+        drop(observer);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 60);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mmap_finish_truncates_after_flush_error() {
+        let worker = Worker::with_state(
+            (),
+            |_, _: TimedEvent| Ok(()),
+            |_| Err(io::Error::other("flush failed")),
+        );
+        let (path, mut observer) = failing_mmap_observer("mmap-flush-error", worker);
+        let error = observer.finish().unwrap_err();
+        assert_eq!(error.to_string(), "flush failed");
+        assert_eq!(fs::metadata(&path).unwrap().len(), 60);
+        drop(observer);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 60);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mmap_drop_truncates_after_worker_error() {
+        let worker = Worker::with_state(
+            (),
+            |_, _: TimedEvent| Ok(()),
+            |_| Err(io::Error::other("flush failed")),
+        );
+        let (path, observer) = failing_mmap_observer("mmap-drop-error", worker);
+        drop(observer);
+        assert_eq!(fs::metadata(&path).unwrap().len(), 60);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn mmap_finish_reports_truncate_error_only_when_alone() {
+        // read-only handle makes set_len fail
+        let path = temp_path("mmap-truncate-error");
+        File::create(&path).unwrap().set_len(4096).unwrap();
+        let mut observer = MemoryMappedFileObserver {
+            worker: Worker::with_state((), |_, _: TimedEvent| Ok(()), |_| Ok(())),
+            file: File::open(&path).unwrap(),
+            total_file_size: Arc::new(AtomicUsize::new(60)),
+        };
+        assert!(observer.finish().is_err());
+        drop(observer);
+
+        // a worker error still wins over the truncate error
+        let mut observer = MemoryMappedFileObserver {
+            worker: Worker::with_state(
+                (),
+                |_, _: TimedEvent| Ok(()),
+                |_| Err(io::Error::other("flush failed")),
+            ),
+            file: File::open(&path).unwrap(),
+            total_file_size: Arc::new(AtomicUsize::new(60)),
+        };
+        assert_eq!(observer.finish().unwrap_err().to_string(), "flush failed");
+        drop(observer);
         fs::remove_file(path).unwrap();
     }
 }
