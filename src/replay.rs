@@ -226,7 +226,7 @@ impl<'a> Cursor<'a> {
 
     fn price(&mut self) -> Result<Price, ReplayError> {
         let value = self.i64()?;
-        Price::new(value).ok_or(ReplayError::NonPositivePrice)
+        Price::new(value).map_err(|_| ReplayError::NonPositivePrice)
     }
 
     fn record(&mut self, expected_sequence: u64) -> Result<Record, ReplayError> {
@@ -279,7 +279,7 @@ impl<'a> Cursor<'a> {
                 let has_quantity = self.u8()? != 0;
                 let quantity = self.u64()?;
                 let new_price = if has_price {
-                    Some(Price::new(price).ok_or(ReplayError::NonPositivePrice)?)
+                    Some(Price::new(price).map_err(|_| ReplayError::NonPositivePrice)?)
                 } else {
                     None
                 };
@@ -390,6 +390,17 @@ mod tests {
         assert!(matches!(decode(&bytes), Err(ReplayError::InvalidSide(2))));
         let bytes = log(vec![record(1, 0, &new_payload(1, 0, 0, 5))]);
         assert!(matches!(decode(&bytes), Err(ReplayError::NonPositivePrice)));
+    }
+
+    #[test]
+    fn negative_record_price_fails_decode_and_replay() {
+        for bytes in [
+            log(vec![record(1, 0, &new_payload(1, 0, -100, 5))]),
+            log(vec![record(2, 0, &trade_payload(1, 2, -100, 5))]),
+        ] {
+            assert!(matches!(decode(&bytes), Err(ReplayError::NonPositivePrice)));
+            assert!(matches!(replay(&bytes), Err(ReplayError::NonPositivePrice)));
+        }
     }
 
     #[test]

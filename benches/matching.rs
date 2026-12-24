@@ -1,7 +1,7 @@
-use std::{hint::black_box, num::NonZero};
+use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use replay::{LimitOrder, OrderBook, Side};
+use replay::{LimitOrder, OrderBook, Price, Side};
 
 const ORDERS: u64 = 10_000;
 
@@ -11,7 +11,7 @@ fn resting_book(side: Side) -> OrderBook {
         book.submit(LimitOrder {
             id,
             side,
-            price: NonZero::new(100 + (id % 100) as i64).unwrap(),
+            price: Price::new(100 + (id % 100) as i64).unwrap(),
             quantity: 1,
         })
         .unwrap();
@@ -49,7 +49,7 @@ fn matching_benchmarks(c: &mut Criterion) {
                         book.submit(LimitOrder {
                             id: ORDERS + 1,
                             side: taker_side,
-                            price: NonZero::new(price).unwrap(),
+                            price: Price::new(price).unwrap(),
                             quantity: ORDERS,
                         })
                         .unwrap(),
@@ -69,7 +69,7 @@ fn matching_benchmarks(c: &mut Criterion) {
                     LimitOrder {
                         id: ORDERS + 1,
                         side: Side::Buy,
-                        price: NonZero::new(199).unwrap(),
+                        price: Price::new(199).unwrap(),
                         quantity: ORDERS,
                     },
                     &mut trades,

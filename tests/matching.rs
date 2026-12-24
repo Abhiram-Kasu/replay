@@ -1,12 +1,10 @@
-use std::num::NonZero;
-
-use replay::{BookError, Level, LimitOrder, OrderBook, Side, Trade};
+use replay::{BookError, Level, LimitOrder, OrderBook, Price, Side, Trade};
 
 fn order(id: u64, side: Side, price: i64, quantity: u64) -> LimitOrder {
     LimitOrder {
         id,
         side,
-        price: NonZero::new(price).unwrap(),
+        price: Price::new(price).unwrap(),
         quantity,
     }
 }
@@ -14,10 +12,9 @@ fn order(id: u64, side: Side, price: i64, quantity: u64) -> LimitOrder {
 #[test]
 fn rejected_orders_do_not_reserve_ids_or_change_the_book() {
     let mut book = OrderBook::new();
-    assert_eq!(
-        book.submit(order(1, Side::Buy, -1, 1)),
-        Err(BookError::NonPositivePrice)
-    );
+    // Non-positive prices fail at construction, before an ID is involved.
+    assert_eq!(Price::new(-1), Err(BookError::NonPositivePrice));
+    assert_eq!(Price::new(0), Err(BookError::NonPositivePrice));
     assert_eq!(
         book.submit(order(1, Side::Buy, 100, 0)),
         Err(BookError::ZeroQuantity)

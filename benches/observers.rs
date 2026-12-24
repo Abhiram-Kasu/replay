@@ -1,14 +1,13 @@
 use std::{
     fs::{self, File, OpenOptions},
     hint::black_box,
-    num::NonZero,
     path::PathBuf,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use replay::{
-    LimitOrder, OrderBook, Side,
+    LimitOrder, OrderBook, Price, Side,
     observe::{BufferedFileObserver, MemoryMappedFileObserver, Observer},
 };
 
@@ -17,7 +16,7 @@ const MMAP_INITIAL_SIZE: usize = 1024 * 1024;
 static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
 
 fn submit_crossing_orders(book: &mut OrderBook) {
-    let price = NonZero::new(100).unwrap();
+    let price = Price::new(100).unwrap();
 
     for trade_number in 0..TRADE_COUNT {
         let sell_id = trade_number * 2 + 1;

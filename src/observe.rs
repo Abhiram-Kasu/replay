@@ -435,7 +435,6 @@ mod tests {
     use super::*;
     use crate::Side;
     use std::fs::{self, OpenOptions};
-    use std::num::NonZero;
 
     fn temp_path(label: &str) -> std::path::PathBuf {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -459,7 +458,7 @@ mod tests {
             .open(&mmap_path)
             .unwrap();
         let mut mmap = MemoryMappedFileObserver::new(file, 1).unwrap();
-        let price = NonZero::new(123).unwrap();
+        let price = Price::new(123).unwrap();
         let events = [
             Event::New(LimitOrder {
                 id: 1,
@@ -531,7 +530,7 @@ mod tests {
             event: Event::New(LimitOrder {
                 id: 9,
                 side: Side::Sell,
-                price: NonZero::new(123).unwrap(),
+                price: Price::new(123).unwrap(),
                 quantity: 7,
             }),
         };
@@ -597,7 +596,7 @@ mod tests {
             let event: TimedEvent = Event::New(LimitOrder {
                 id: 1,
                 side: Side::Buy,
-                price: NonZero::new(100).unwrap(),
+                price: Price::new(100).unwrap(),
                 quantity: 1,
             })
             .into();

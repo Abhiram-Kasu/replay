@@ -2,12 +2,11 @@ use std::{
     env,
     error::Error,
     fs::{self, File, OpenOptions},
-    num::NonZero,
     path::PathBuf,
 };
 
 use replay::{
-    LimitOrder, OrderBook, Side, Trade,
+    LimitOrder, OrderBook, Price, Side, Trade,
     observe::{BufferedFileObserver, ConsoleLogger, MemoryMappedFileObserver, MultiObserver},
 };
 
@@ -36,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         Box::new(buffered),
         Box::new(mmap),
     ]));
-    let price = NonZero::new(101).unwrap();
+    let price = Price::new(101).unwrap();
     for (id, quantity) in [(1, 5), (2, 3)] {
         book.submit(LimitOrder {
             id,

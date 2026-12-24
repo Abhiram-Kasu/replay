@@ -16,7 +16,37 @@ use crate::observe::Observer;
 use crate::observe::TimedEvent;
 
 pub type OrderId = u64;
-pub type Price = NonZero<i64>;
+
+/// A positive price in integer ticks. Non-positive prices are
+/// unrepresentable; construction is the only validation point.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Price(NonZero<i64>);
+
+impl Price {
+    pub const fn new(ticks: i64) -> Result<Self, BookError> {
+        match NonZero::new(ticks) {
+            Some(ticks) if ticks.get() > 0 => Ok(Self(ticks)),
+            _ => Err(BookError::NonPositivePrice),
+        }
+    }
+
+    pub const fn get(self) -> i64 {
+        self.0.get()
+    }
+}
+
+impl std::fmt::Debug for Price {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::fmt::Display for Price {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 pub type Quantity = u64;
 
 /// The side of an order.  A buy order matches the best ask; a sell order
@@ -167,9 +197,6 @@ impl OrderBook {
         trades: &mut Vec<Trade>,
     ) -> Result<(), BookError> {
         self.check_observer()?;
-        if order.price.get() <= 0 {
-            return Err(BookError::NonPositivePrice);
-        }
         if order.quantity == 0 {
             return Err(BookError::ZeroQuantity);
         }
@@ -474,7 +501,7 @@ mod tests {
         let mut book = OrderBook::new_with_observer(RecordingObserver {
             events: Arc::clone(&events),
         });
-        let price = NonZero::new(100).unwrap();
+        let price = Price::new(100).unwrap();
 
         book.submit(order(1, Side::Sell, price, 2)).unwrap();
         book.submit(order(2, Side::Buy, price, 1)).unwrap();
@@ -490,7 +517,7 @@ mod tests {
 
     #[test]
     fn submit_into_appends_same_fills_as_submit() {
-        let price = NonZero::new(100).unwrap();
+        let price = Price::new(100).unwrap();
         let mut expected_book = OrderBook::new();
         expected_book
             .submit(order(1, Side::Sell, price, 5))
@@ -508,7 +535,7 @@ mod tests {
 
     #[test]
     fn submit_into_no_fill_leaves_buffer_unchanged() {
-        let price = NonZero::new(100).unwrap();
+        let price = Price::new(100).unwrap();
         let mut book = OrderBook::new();
         let mut trades = vec![Trade {
             maker_id: 9,
@@ -526,7 +553,7 @@ mod tests {
 
     #[test]
     fn submit_into_buffer_reused_across_orders() {
-        let price = NonZero::new(100).unwrap();
+        let price = Price::new(100).unwrap();
         let mut book = OrderBook::new();
         book.submit(order(1, Side::Sell, price, 5)).unwrap();
 
@@ -548,15 +575,15 @@ mod tests {
     #[test]
     fn matches_in_price_then_time_priority() {
         let mut book = OrderBook::new();
-        book.submit(order(1, Side::Sell, NonZero::new(101).unwrap(), 5))
+        book.submit(order(1, Side::Sell, Price::new(101).unwrap(), 5))
             .unwrap();
-        book.submit(order(2, Side::Sell, NonZero::new(101).unwrap(), 4))
+        book.submit(order(2, Side::Sell, Price::new(101).unwrap(), 4))
             .unwrap();
-        book.submit(order(3, Side::Sell, NonZero::new(102).unwrap(), 7))
+        book.submit(order(3, Side::Sell, Price::new(102).unwrap(), 7))
             .unwrap();
 
         let trades = book
-            .submit(order(4, Side::Buy, NonZero::new(102).unwrap(), 10))
+            .submit(order(4, Side::Buy, Price::new(102).unwrap(), 10))
             .unwrap();
 
         assert_eq!(
@@ -565,19 +592,19 @@ mod tests {
                 Trade {
                     maker_id: 1,
                     taker_id: 4,
-                    price: NonZero::new(101).unwrap(),
+                    price: Price::new(101).unwrap(),
                     quantity: 5
                 },
                 Trade {
                     maker_id: 2,
                     taker_id: 4,
-                    price: NonZero::new(101).unwrap(),
+                    price: Price::new(101).unwrap(),
                     quantity: 4
                 },
                 Trade {
                     maker_id: 3,
                     taker_id: 4,
-                    price: NonZero::new(102).unwrap(),
+                    price: Price::new(102).unwrap(),
                     quantity: 1
                 },
             ]
@@ -585,7 +612,7 @@ mod tests {
         assert_eq!(
             book.best_ask(),
             Some(Level {
-                price: NonZero::new(102).unwrap(),
+                price: Price::new(102).unwrap(),
                 quantity: 6,
                 order_count: 1
             })
@@ -596,11 +623,11 @@ mod tests {
     #[test]
     fn execution_uses_the_resting_orders_price() {
         let mut book = OrderBook::new();
-        book.submit(order(1, Side::Buy, NonZero::new(100).unwrap(), 3))
+        book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 3))
             .unwrap();
 
         let trades = book
-            .submit(order(2, Side::Sell, NonZero::new(99).unwrap(), 2))
+            .submit(order(2, Side::Sell, Price::new(99).unwrap(), 2))
             .unwrap();
 
         assert_eq!(
@@ -608,14 +635,14 @@ mod tests {
             vec![Trade {
                 maker_id: 1,
                 taker_id: 2,
-                price: NonZero::new(100).unwrap(),
+                price: Price::new(100).unwrap(),
                 quantity: 2
             }]
         );
         assert_eq!(
             book.best_bid(),
             Some(Level {
-                price: NonZero::new(100).unwrap(),
+                price: Price::new(100).unwrap(),
                 quantity: 1,
                 order_count: 1
             })
@@ -625,9 +652,9 @@ mod tests {
     #[test]
     fn cancel_removes_only_the_requested_order() {
         let mut book = OrderBook::new();
-        book.submit(order(1, Side::Buy, NonZero::new(100).unwrap(), 2))
+        book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 2))
             .unwrap();
-        book.submit(order(2, Side::Buy, NonZero::new(100).unwrap(), 5))
+        book.submit(order(2, Side::Buy, Price::new(100).unwrap(), 5))
             .unwrap();
 
         assert_eq!(
@@ -635,19 +662,27 @@ mod tests {
             Ok(CancelledOrder {
                 id: 1,
                 side: Side::Buy,
-                price: NonZero::new(100).unwrap(),
+                price: Price::new(100).unwrap(),
                 quantity: 2
             })
         );
         assert_eq!(
             book.best_bid(),
             Some(Level {
-                price: NonZero::new(100).unwrap(),
+                price: Price::new(100).unwrap(),
                 quantity: 5,
                 order_count: 1
             })
         );
         assert_eq!(book.cancel(1), Err(BookError::UnknownOrderId(1)));
+    }
+
+    #[test]
+    fn price_rejects_non_positive_ticks() {
+        assert_eq!(Price::new(0), Err(BookError::NonPositivePrice));
+        assert_eq!(Price::new(-1), Err(BookError::NonPositivePrice));
+        assert_eq!(Price::new(100).unwrap().get(), 100);
+        assert!(Price::new(99).unwrap() < Price::new(100).unwrap());
     }
 
     #[test]
@@ -661,13 +696,13 @@ mod tests {
     fn rejects_invalid_or_reused_ids() {
         let mut book = OrderBook::new();
         assert_eq!(
-            book.submit(order(1, Side::Buy, NonZero::new(100).unwrap(), 0)),
+            book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 0)),
             Err(BookError::ZeroQuantity)
         );
-        book.submit(order(1, Side::Buy, NonZero::new(100).unwrap(), 1))
+        book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 1))
             .unwrap();
         assert_eq!(
-            book.submit(order(1, Side::Sell, NonZero::new(100).unwrap(), 1)),
+            book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 1)),
             Err(BookError::DuplicateOrderId(1))
         );
     }

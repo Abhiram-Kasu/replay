@@ -1,11 +1,10 @@
 use std::{
     fs::{self, File},
-    num::NonZero,
     path::PathBuf,
 };
 
 use replay::{
-    Level, LimitOrder, OrderBook, Side,
+    Level, LimitOrder, OrderBook, Price, Side,
     observe::{BufferedFileObserver, Event, log_header, record_checksum},
     replay::{Record, ReplayError, decode, replay as replay_log, verify},
 };
@@ -23,7 +22,7 @@ fn order(id: u64, side: Side, price: i64, quantity: u64) -> LimitOrder {
     LimitOrder {
         id,
         side,
-        price: NonZero::new(price).unwrap(),
+        price: Price::new(price).unwrap(),
         quantity,
     }
 }
