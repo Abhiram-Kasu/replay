@@ -9,10 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::worker::Worker;
-use crate::{LimitOrder, Price, Trade};
+use crate::{LimitOrder, Price, StopLimitOrder, Trade};
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Event {
     New(LimitOrder),
+    NewStop(StopLimitOrder),
+    StopTriggered {
+        order_id: u64,
+    },
     Trade(Trade),
     Cancel {
         order_id: u64,
@@ -24,9 +28,10 @@ pub enum Event {
     },
 }
 /// Versioned log format: every file starts with this header, then records.
-/// Version 2 appends a 4-byte FNV-1a checksum to each record.
+/// Version 2 appends a 4-byte FNV-1a checksum to each record. Version 3
+/// adds stop-limit records (tags 5 and 6); version 2 logs still decode.
 pub const LOG_MAGIC: &[u8; 4] = b"RPLY";
-pub const LOG_VERSION: u16 = 2;
+pub const LOG_VERSION: u16 = 3;
 pub const LOG_HEADER_LEN: usize = 6;
 
 /// FNV-1a 32-bit checksum over a record's bytes, stored after each record.
@@ -59,7 +64,7 @@ pub struct TimedEvent {
 }
 
 impl TimedEvent {
-    const MAX_BINARY_LEN: usize = 61;
+    const MAX_BINARY_LEN: usize = 62;
 
     pub fn sequenced(event: Event, sequence: u64) -> Self {
         Self {
@@ -79,6 +84,8 @@ impl TimedEvent {
     fn binary_len(&self) -> usize {
         match self.event {
             Event::New(_) => 54,
+            Event::NewStop(_) => 62,
+            Event::StopTriggered { .. } => 37,
             Event::Trade(_) => 61,
             Event::Cancel { .. } => 37,
             Event::Amend { .. } => 55,
@@ -107,6 +114,25 @@ impl TimedEvent {
                     });
                     writer.i64(order.price.get());
                     writer.u64(order.quantity);
+                }
+                Event::NewStop(order) => {
+                    writer.u8(5);
+                    writer.u64(self.sequence);
+                    writer.u128(self.time);
+                    writer.u64(order.id);
+                    writer.u8(match order.side {
+                        crate::Side::Buy => 0,
+                        crate::Side::Sell => 1,
+                    });
+                    writer.i64(order.stop_price.get());
+                    writer.i64(order.limit_price.get());
+                    writer.u64(order.quantity);
+                }
+                Event::StopTriggered { order_id } => {
+                    writer.u8(6);
+                    writer.u64(self.sequence);
+                    writer.u128(self.time);
+                    writer.u64(order_id);
                 }
                 Event::Trade(trade) => {
                     writer.u8(2);
@@ -433,7 +459,7 @@ impl MemoryMappedFileObserver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Side;
+    use crate::{Side, StopLimitOrder};
     use std::fs::{self, OpenOptions};
 
     fn temp_path(label: &str) -> std::path::PathBuf {
@@ -478,6 +504,14 @@ mod tests {
                 price,
                 quantity: 3,
             }),
+            Event::NewStop(StopLimitOrder {
+                id: 3,
+                side: Side::Buy,
+                stop_price: price,
+                limit_price: price,
+                quantity: 2,
+            }),
+            Event::StopTriggered { order_id: 3 },
             Event::Cancel { order_id: 1 },
             Event::Amend {
                 order_id: 2,

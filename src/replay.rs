@@ -3,13 +3,16 @@
 //! Decodes versioned binary logs, re-executes the logged commands against a
 //! fresh book, checks the logged trades against the trades replay produces,
 //! and compares the rebuilt book's digest with the live book's. Commands
-//! (New, Cancel) are replayed; trades are outputs, never re-applied.
+//! (New, NewStop, Cancel) are replayed; trades and stop triggers are
+//! outputs, never re-applied, and must match replay's outputs in order.
 
 use std::io;
 
+use std::sync::{Arc, Mutex};
+
 use crate::{
-    BookError, LimitOrder, OrderBook, Price, Trade,
-    observe::{Event, LOG_HEADER_LEN, LOG_MAGIC, LOG_VERSION, record_checksum},
+    BookError, LimitOrder, OrderBook, Price, Side, StopLimitOrder, Trade,
+    observe::{Event, LOG_HEADER_LEN, LOG_MAGIC, Observer, TimedEvent, record_checksum},
 };
 
 /// One decoded log record: engine sequence, wall-clock timestamp, event.
@@ -32,6 +35,9 @@ pub enum ReplayError {
     ChecksumMismatch { sequence: u64 },
     SequenceGap { expected: u64, found: u64 },
     UnexpectedTrade(Trade),
+    UnexpectedStopTrigger(u64),
+    MissingStopTrigger(u64),
+    StopTriggerMismatch { expected: u64, found: u64 },
     TradeMismatch { expected: Trade, found: Trade },
     MissingTrade(Trade),
     AmendNotSupported,
@@ -64,6 +70,19 @@ impl std::fmt::Display for ReplayError {
             Self::UnexpectedTrade(trade) => {
                 write!(f, "trade without a preceding command: {trade:?}")
             }
+            Self::UnexpectedStopTrigger(id) => {
+                write!(f, "stop trigger without a preceding command: order {id}")
+            }
+            Self::MissingStopTrigger(id) => {
+                write!(
+                    f,
+                    "replayed stop trigger for order {id} is missing from the log"
+                )
+            }
+            Self::StopTriggerMismatch { expected, found } => write!(
+                f,
+                "logged stop trigger for order {found} does not match replayed trigger for order {expected}"
+            ),
             Self::TradeMismatch { expected, found } => write!(
                 f,
                 "logged trade {found:?} does not match replayed trade {expected:?}"
@@ -116,7 +135,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<Record>, ReplayError> {
         return Err(ReplayError::LegacyFormat);
     }
     let version = u16::from_le_bytes(data[4..6].try_into().unwrap());
-    if version != LOG_VERSION {
+    if !(2..=3).contains(&version) {
         return Err(ReplayError::UnsupportedVersion(version));
     }
     let mut cursor = Cursor {
@@ -126,45 +145,66 @@ pub fn decode(data: &[u8]) -> Result<Vec<Record>, ReplayError> {
     let mut records = Vec::new();
     let mut expected_sequence = 0;
     while cursor.offset < data.len() {
-        records.push(cursor.record(expected_sequence)?);
+        records.push(cursor.record(expected_sequence, version)?);
         expected_sequence += 1;
     }
     Ok(records)
 }
 
-/// Rebuild the book from a log, verifying each logged trade against the
-/// trades replay produces.
+/// Rebuild the book from a log, verifying each logged output (trade or
+/// stop trigger) against the outputs replay produces, in order.
 pub fn replay(data: &[u8]) -> Result<ReplayedBook, ReplayError> {
     let records = decode(data)?;
-    let mut book = OrderBook::new();
+    // Record replay's own events so outputs can be compared exactly,
+    // including trigger/trade interleaving during cascades.
+    let produced = Arc::new(Mutex::new(Vec::new()));
+    struct RecordingObserver(Arc<Mutex<Vec<Event>>>);
+    impl Observer for RecordingObserver {
+        fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn std::error::Error>> {
+            self.0.lock().unwrap().push(event.event());
+            Ok(())
+        }
+    }
+    let mut book = OrderBook::new_with_observer(RecordingObserver(Arc::clone(&produced)));
     let mut index = 0;
     let mut trades_verified = 0;
     while index < records.len() {
         let record = records[index];
         match record.event {
-            Event::New(order) => {
-                let trades = book.submit(order)?;
-                index += 1;
-                for expected in trades {
-                    let Some(next) = records.get(index) else {
-                        return Err(ReplayError::MissingTrade(expected));
-                    };
-                    let Event::Trade(found) = next.event else {
-                        return Err(ReplayError::MissingTrade(expected));
-                    };
+            Event::New(order) => book.submit(order).map(|_| ())?,
+            Event::NewStop(order) => book.submit_stop_limit(order).map(|_| ())?,
+            Event::Cancel { order_id } => book.cancel(order_id).map(|_| ())?,
+            Event::Trade(trade) => return Err(ReplayError::UnexpectedTrade(trade)),
+            Event::StopTriggered { order_id } => {
+                return Err(ReplayError::UnexpectedStopTrigger(order_id));
+            }
+            Event::Amend { .. } => return Err(ReplayError::AmendNotSupported),
+        }
+        index += 1;
+        // The command republishes itself first; the rest are its outputs.
+        let outputs: Vec<Event> = produced.lock().unwrap().drain(..).skip(1).collect();
+        for expected in outputs {
+            let Some(next) = records.get(index) else {
+                return Err(missing_output(expected));
+            };
+            match (expected, next.event) {
+                (Event::Trade(expected), Event::Trade(found)) => {
                     if found != expected {
                         return Err(ReplayError::TradeMismatch { expected, found });
                     }
                     trades_verified += 1;
-                    index += 1;
                 }
+                (
+                    Event::StopTriggered { order_id: expected },
+                    Event::StopTriggered { order_id: found },
+                ) => {
+                    if found != expected {
+                        return Err(ReplayError::StopTriggerMismatch { expected, found });
+                    }
+                }
+                (expected, _) => return Err(missing_output(expected)),
             }
-            Event::Cancel { order_id } => {
-                book.cancel(order_id)?;
-                index += 1;
-            }
-            Event::Trade(trade) => return Err(ReplayError::UnexpectedTrade(trade)),
-            Event::Amend { .. } => return Err(ReplayError::AmendNotSupported),
+            index += 1;
         }
     }
     Ok(ReplayedBook {
@@ -173,6 +213,15 @@ pub fn replay(data: &[u8]) -> Result<ReplayedBook, ReplayError> {
         records: records.len(),
         trades_verified,
     })
+}
+
+fn missing_output(expected: Event) -> ReplayError {
+    match expected {
+        Event::Trade(trade) => ReplayError::MissingTrade(trade),
+        Event::StopTriggered { order_id } => ReplayError::MissingStopTrigger(order_id),
+        // Commands never appear as outputs.
+        _ => unreachable!("command event in replay outputs"),
+    }
 }
 
 /// Replay a log and require the rebuilt book to match a live book's digest.
@@ -229,7 +278,15 @@ impl<'a> Cursor<'a> {
         Price::new(value).map_err(|_| ReplayError::NonPositivePrice)
     }
 
-    fn record(&mut self, expected_sequence: u64) -> Result<Record, ReplayError> {
+    fn side(&mut self) -> Result<Side, ReplayError> {
+        match self.u8()? {
+            0 => Ok(Side::Buy),
+            1 => Ok(Side::Sell),
+            side => Err(ReplayError::InvalidSide(side)),
+        }
+    }
+
+    fn record(&mut self, expected_sequence: u64, version: u16) -> Result<Record, ReplayError> {
         let start = self.offset;
         let tag = self.u8()?;
         let sequence = self.u64()?;
@@ -243,11 +300,7 @@ impl<'a> Cursor<'a> {
         let event = match tag {
             1 => {
                 let id = self.u64()?;
-                let side = match self.u8()? {
-                    0 => crate::Side::Buy,
-                    1 => crate::Side::Sell,
-                    side => return Err(ReplayError::InvalidSide(side)),
-                };
+                let side = self.side()?;
                 let price = self.price()?;
                 let quantity = self.u64()?;
                 Event::New(LimitOrder {
@@ -257,6 +310,23 @@ impl<'a> Cursor<'a> {
                     quantity,
                 })
             }
+            5 if version >= 3 => {
+                let id = self.u64()?;
+                let side = self.side()?;
+                let stop_price = self.price()?;
+                let limit_price = self.price()?;
+                let quantity = self.u64()?;
+                Event::NewStop(StopLimitOrder {
+                    id,
+                    side,
+                    stop_price,
+                    limit_price,
+                    quantity,
+                })
+            }
+            6 if version >= 3 => Event::StopTriggered {
+                order_id: self.u64()?,
+            },
             2 => {
                 let maker_id = self.u64()?;
                 let taker_id = self.u64()?;
@@ -331,6 +401,15 @@ mod tests {
         payload
     }
 
+    fn stop_payload(id: u64, side: u8, stop: i64, limit: i64, quantity: u64) -> Vec<u8> {
+        let mut payload = id.to_le_bytes().to_vec();
+        payload.push(side);
+        payload.extend_from_slice(&stop.to_le_bytes());
+        payload.extend_from_slice(&limit.to_le_bytes());
+        payload.extend_from_slice(&quantity.to_le_bytes());
+        payload
+    }
+
     fn trade_payload(maker_id: u64, taker_id: u64, price: i64, quantity: u64) -> Vec<u8> {
         let mut payload = maker_id.to_le_bytes().to_vec();
         payload.extend_from_slice(&taker_id.to_le_bytes());
@@ -340,7 +419,7 @@ mod tests {
     }
 
     fn log(records: Vec<Vec<u8>>) -> Vec<u8> {
-        let mut bytes = header(2);
+        let mut bytes = header(3);
         for record in records {
             bytes.extend(record);
         }
@@ -370,9 +449,11 @@ mod tests {
             Err(ReplayError::UnsupportedVersion(1))
         ));
         assert!(matches!(
-            decode(&header(3)),
-            Err(ReplayError::UnsupportedVersion(3))
+            decode(&header(4)),
+            Err(ReplayError::UnsupportedVersion(4))
         ));
+        // Version 2 logs predate stop records and still decode.
+        assert!(decode(&header(2)).unwrap().is_empty());
     }
 
     #[test]
@@ -469,5 +550,28 @@ mod tests {
             if trade.maker_id == 1 && trade.taker_id == 2 && trade.quantity == 1));
         assert!(matches!(records[3].event, Event::Cancel { order_id: 1 }));
         assert_eq!(records[3].sequence, 3);
+    }
+
+    #[test]
+    fn decodes_stop_records_only_in_version_3() {
+        let bytes = log(vec![
+            record(5, 0, &stop_payload(1, 0, 100, 101, 3)),
+            record(6, 1, &1_u64.to_le_bytes()),
+        ]);
+        let records = decode(&bytes).unwrap();
+        assert!(matches!(records[0].event, Event::NewStop(order)
+            if order.id == 1 && order.stop_price.get() == 100
+                && order.limit_price.get() == 101 && order.quantity == 3));
+        assert!(matches!(
+            records[1].event,
+            Event::StopTriggered { order_id: 1 }
+        ));
+        // The same records under a version 2 header are unknown tags.
+        let mut v2 = bytes;
+        v2[4..6].copy_from_slice(&2_u16.to_le_bytes());
+        assert!(matches!(decode(&v2), Err(ReplayError::InvalidTag(5))));
+        // A non-positive stop price fails decode like any other price.
+        let bytes = log(vec![record(5, 0, &stop_payload(1, 0, -100, 101, 3))]);
+        assert!(matches!(decode(&bytes), Err(ReplayError::NonPositivePrice)));
     }
 }

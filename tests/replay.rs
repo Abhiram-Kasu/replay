@@ -4,7 +4,7 @@ use std::{
 };
 
 use replay::{
-    Level, LimitOrder, OrderBook, Price, Side,
+    Level, LimitOrder, OrderBook, Price, Side, StopLimitOrder,
     observe::{BufferedFileObserver, Event, log_header, record_checksum},
     replay::{Record, ReplayError, decode, replay as replay_log, verify},
 };
@@ -61,6 +61,8 @@ fn encode(records: &[Record]) -> Vec<u8> {
             Event::Trade(_) => 2,
             Event::Cancel { .. } => 3,
             Event::Amend { .. } => 4,
+            Event::NewStop(_) => 5,
+            Event::StopTriggered { .. } => 6,
         });
         bytes.extend_from_slice(&record.sequence.to_le_bytes());
         bytes.extend_from_slice(&record.time.to_le_bytes());
@@ -93,6 +95,19 @@ fn encode(records: &[Record]) -> Vec<u8> {
                 bytes.extend_from_slice(&new_price.map_or(0, |price| price.get()).to_le_bytes());
                 bytes.push(u8::from(new_quantity.is_some()));
                 bytes.extend_from_slice(&new_quantity.unwrap_or(0).to_le_bytes());
+            }
+            Event::NewStop(order) => {
+                bytes.extend_from_slice(&order.id.to_le_bytes());
+                bytes.push(match order.side {
+                    Side::Buy => 0,
+                    Side::Sell => 1,
+                });
+                bytes.extend_from_slice(&order.stop_price.get().to_le_bytes());
+                bytes.extend_from_slice(&order.limit_price.get().to_le_bytes());
+                bytes.extend_from_slice(&order.quantity.to_le_bytes());
+            }
+            Event::StopTriggered { order_id } => {
+                bytes.extend_from_slice(&order_id.to_le_bytes());
             }
         }
         bytes.extend_from_slice(&record_checksum(&bytes[start..]).to_le_bytes());
@@ -241,4 +256,58 @@ fn seeded_session_replays() {
         assert_eq!(replayed.digest, digest);
         assert_eq!(replayed.book.resting_order_count(), 0);
     }
+}
+
+fn stop(id: u64, side: Side, stop_price: i64, limit_price: i64, quantity: u64) -> StopLimitOrder {
+    StopLimitOrder {
+        id,
+        side,
+        stop_price: Price::new(stop_price).unwrap(),
+        limit_price: Price::new(limit_price).unwrap(),
+        quantity,
+    }
+}
+
+#[test]
+fn stop_session_replays_with_cascade_and_held_stop() {
+    let path = temp_path("stops");
+    let mut logged =
+        OrderBook::new_with_observer(BufferedFileObserver::new(File::create(&path).unwrap()));
+    let mut live = OrderBook::new();
+    // Asks at 100 and 105; a buy stop at 100 whose fill at 105 then
+    // triggers a second buy stop at 105; a sell stop that stays held.
+    for book in [&mut logged, &mut live] {
+        book.submit(order(1, Side::Sell, 100, 5)).unwrap();
+        book.submit(order(2, Side::Sell, 105, 5)).unwrap();
+        book.submit_stop_limit(stop(3, Side::Buy, 100, 105, 8))
+            .unwrap();
+        book.submit_stop_limit(stop(4, Side::Buy, 105, 105, 2))
+            .unwrap();
+        book.submit_stop_limit(stop(5, Side::Sell, 90, 90, 1))
+            .unwrap();
+        let trades = book.submit(order(6, Side::Buy, 100, 1)).unwrap();
+        assert_eq!(trades.len(), 4);
+        assert_eq!(book.held_stop_count(), 1);
+    }
+    let digest = live.digest();
+    logged.finish().unwrap();
+    let bytes = fs::read(&path).unwrap();
+    fs::remove_file(path).unwrap();
+    let replayed = verify(&bytes, &live).unwrap();
+    assert_eq!(replayed.digest, digest);
+    assert_eq!(replayed.trades_verified, 4);
+    assert_eq!(replayed.book.held_stop_count(), 1);
+    assert_eq!(replayed.book.best_bid(), live.best_bid());
+    assert_eq!(replayed.book.best_ask(), live.best_ask());
+}
+
+#[test]
+fn version_2_log_without_stops_still_replays() {
+    let (bytes, digest, _, _, _) = scripted_session();
+    // Same records, header downgraded: no stop tags, so v2 decodes it.
+    let mut v2 = bytes;
+    v2[4..6].copy_from_slice(&2_u16.to_le_bytes());
+    let replayed = replay_log(&v2).unwrap();
+    assert_eq!(replayed.digest, digest);
+    assert_eq!(replayed.trades_verified, 3);
 }

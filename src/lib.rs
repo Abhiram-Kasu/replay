@@ -67,6 +67,35 @@ pub struct LimitOrder {
     pub quantity: Quantity,
 }
 
+/// A stop-limit order: held off-book until a trade prints at or through
+/// `stop_price`, then entered as a limit order at `limit_price`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StopLimitOrder {
+    pub id: OrderId,
+    pub side: Side,
+    pub stop_price: Price,
+    pub limit_price: Price,
+    pub quantity: Quantity,
+}
+
+impl StopLimitOrder {
+    fn triggered_by(&self, print: Price) -> bool {
+        match self.side {
+            Side::Buy => print >= self.stop_price,
+            Side::Sell => print <= self.stop_price,
+        }
+    }
+
+    fn as_limit(&self) -> LimitOrder {
+        LimitOrder {
+            id: self.id,
+            side: self.side,
+            price: self.limit_price,
+            quantity: self.quantity,
+        }
+    }
+}
+
 /// A fill created by the matching engine.  The trade takes place at the
 /// resting (maker) order's price.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -144,6 +173,10 @@ pub struct OrderBook {
     bids: BTreeMap<Price, PriceLevel>,
     asks: BTreeMap<Price, PriceLevel>,
     resting_orders: BTreeMap<OrderId, RestingOrder>,
+    /// Held stop-limit orders in submission order, which is also their
+    /// activation order when one print triggers several.
+    held_stops: VecDeque<StopLimitOrder>,
+    last_trade_price: Option<Price>,
     /// IDs are never reused, including when an order fully executes instead
     /// of becoming a resting order.  This makes an event stream unambiguous.
     seen_order_ids: BTreeSet<OrderId>,
@@ -163,6 +196,8 @@ impl std::fmt::Debug for OrderBook {
             .field("bids", &self.bids)
             .field("asks", &self.asks)
             .field("resting_orders", &self.resting_orders)
+            .field("held_stops", &self.held_stops)
+            .field("last_trade_price", &self.last_trade_price)
             .field("seen_order_ids", &self.seen_order_ids)
             .field("next_sequence", &self.next_sequence)
             .finish()
@@ -204,11 +239,56 @@ impl OrderBook {
             return Err(BookError::DuplicateOrderId(order.id));
         }
 
-        let mut remaining = order.quantity;
         let first_fill = trades.len();
-
         self.publish(Event::New(order))?;
+        self.execute_limit(order, trades);
+        self.drain_prints(trades, first_fill)
+    }
 
+    /// Submit a stop-limit order. It is held off-book until a trade prints
+    /// at or through its stop price, then entered as a limit order.
+    /// Returns fills from activation, including any cascade it triggers;
+    /// empty while the stop is held.
+    pub fn submit_stop_limit(&mut self, order: StopLimitOrder) -> Result<Vec<Trade>, BookError> {
+        let mut trades = Vec::new();
+        self.submit_stop_limit_into(order, &mut trades)?;
+        Ok(trades)
+    }
+
+    /// Like [`submit_stop_limit`](Self::submit_stop_limit), but appends
+    /// fills to `trades`. The buffer is not cleared first.
+    pub fn submit_stop_limit_into(
+        &mut self,
+        order: StopLimitOrder,
+        trades: &mut Vec<Trade>,
+    ) -> Result<(), BookError> {
+        self.check_observer()?;
+        if order.quantity == 0 {
+            return Err(BookError::ZeroQuantity);
+        }
+        if !self.seen_order_ids.insert(order.id) {
+            return Err(BookError::DuplicateOrderId(order.id));
+        }
+        let first_fill = trades.len();
+        self.publish(Event::NewStop(order))?;
+        // A stop the last print already satisfies activates immediately,
+        // rather than waiting for a print that may never come.
+        if self
+            .last_trade_price
+            .is_some_and(|print| order.triggered_by(print))
+        {
+            self.activate_stop(order, trades)?;
+            self.drain_prints(trades, first_fill)?;
+        } else {
+            self.held_stops.push_back(order);
+        }
+        Ok(())
+    }
+
+    /// Match a limit order against the book, resting any remainder.
+    /// Fills append to `trades`; publishing them is the caller's job.
+    fn execute_limit(&mut self, order: LimitOrder, trades: &mut Vec<Trade>) {
+        let mut remaining = order.quantity;
         match order.side {
             Side::Buy => {
                 while remaining > 0 {
@@ -217,7 +297,6 @@ impl OrderBook {
                         break;
                     };
                     if best_ask > order.price {
-                        // Too high
                         break;
                     }
                     self.match_ask(order.id, best_ask, &mut remaining, trades);
@@ -235,7 +314,6 @@ impl OrderBook {
                 }
             }
         }
-
         if remaining > 0 {
             self.rest(
                 RestingOrder {
@@ -246,17 +324,66 @@ impl OrderBook {
                 order.id,
             );
         }
+    }
 
-        for trade in trades[first_fill..].iter().copied() {
-            self.publish(Event::Trade(trade))?;
+    fn activate_stop(
+        &mut self,
+        stop: StopLimitOrder,
+        trades: &mut Vec<Trade>,
+    ) -> Result<(), BookError> {
+        self.publish(Event::StopTriggered { order_id: stop.id })?;
+        self.execute_limit(stop.as_limit(), trades);
+        Ok(())
+    }
+
+    /// Publish fills from `first_fill` onward in print order, activating
+    /// stops each print triggers. Stops triggered by one print activate in
+    /// submission order before the next print is processed; their fills
+    /// append to `trades` and are processed in turn, so cascades unfold
+    /// breadth-first by print and every stop activates at most once.
+    fn drain_prints(
+        &mut self,
+        trades: &mut Vec<Trade>,
+        first_fill: usize,
+    ) -> Result<(), BookError> {
+        let mut print_index = first_fill;
+        while print_index < trades.len() {
+            let print = trades[print_index];
+            print_index += 1;
+            self.last_trade_price = Some(print.price);
+            self.publish(Event::Trade(print))?;
+            let mut triggered = Vec::new();
+            self.held_stops.retain(|stop| {
+                if stop.triggered_by(print.price) {
+                    triggered.push(*stop);
+                    false
+                } else {
+                    true
+                }
+            });
+            for stop in triggered {
+                self.activate_stop(stop, trades)?;
+            }
         }
-
         Ok(())
     }
 
     /// Remove the unfilled portion of a resting order.
     pub fn cancel(&mut self, id: OrderId) -> Result<CancelledOrder, BookError> {
         self.check_observer()?;
+        if let Some(position) = self.held_stops.iter().position(|stop| stop.id == id) {
+            let stop = self
+                .held_stops
+                .remove(position)
+                .expect("position came from the held stops");
+            self.publish(Event::Cancel { order_id: id })?;
+            return Ok(CancelledOrder {
+                id,
+                side: stop.side,
+                price: stop.limit_price,
+                quantity: stop.quantity,
+            });
+        }
         let order = self
             .resting_orders
             .remove(&id)
@@ -336,9 +463,14 @@ impl OrderBook {
         self.resting_orders.len()
     }
 
-    /// Stable digest of resting state, for verifying a replayed book matches
-    /// the live one. FNV-1a over resting orders in canonical order: bids then
-    /// asks, each in ascending price and FIFO queue order.
+    pub fn held_stop_count(&self) -> usize {
+        self.held_stops.len()
+    }
+
+    /// Stable digest of book state, for verifying a replayed book matches
+    /// the live one. FNV-1a over resting orders in canonical order (bids
+    /// then asks, ascending price, FIFO within a level), then held stops
+    /// in submission order and the last trade price.
     pub fn digest(&self) -> u64 {
         let mut hash = 0xcbf29ce484222325_u64;
         for (side, levels) in [(Side::Buy, &self.bids), (Side::Sell, &self.asks)] {
@@ -352,6 +484,19 @@ impl OrderBook {
                 }
             }
         }
+        // Held stops and the last print decide future activations, so a
+        // replay that lost either must not digest-equal the live book.
+        for stop in &self.held_stops {
+            hash = mix_u64(hash, stop.id);
+            hash = mix_u64(hash, stop.side as u64);
+            hash = mix_u64(hash, stop.stop_price.get() as u64);
+            hash = mix_u64(hash, stop.limit_price.get() as u64);
+            hash = mix_u64(hash, stop.quantity);
+        }
+        hash = mix_u64(
+            hash,
+            self.last_trade_price.map_or(0, |price| price.get() as u64),
+        );
         hash
     }
 
@@ -705,5 +850,207 @@ mod tests {
             book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 1)),
             Err(BookError::DuplicateOrderId(1))
         );
+    }
+
+    fn stop(
+        id: OrderId,
+        side: Side,
+        stop_price: i64,
+        limit_price: i64,
+        quantity: Quantity,
+    ) -> StopLimitOrder {
+        StopLimitOrder {
+            id,
+            side,
+            stop_price: Price::new(stop_price).unwrap(),
+            limit_price: Price::new(limit_price).unwrap(),
+            quantity,
+        }
+    }
+
+    #[test]
+    fn buy_stop_held_until_print_at_stop() {
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, Price::new(99).unwrap(), 5))
+            .unwrap();
+        book.submit(order(2, Side::Sell, Price::new(100).unwrap(), 5))
+            .unwrap();
+        // Held: no print yet, and it does not rest or match.
+        assert!(
+            book.submit_stop_limit(stop(3, Side::Buy, 100, 100, 4))
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(book.held_stop_count(), 1);
+        assert_eq!(book.best_bid(), None);
+        // A print below the stop does not trigger it.
+        let trades = book
+            .submit(order(4, Side::Buy, Price::new(99).unwrap(), 1))
+            .unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(book.held_stop_count(), 1);
+        // Sweeping through 99 prints at 100, which activates it.
+        let trades = book
+            .submit(order(5, Side::Buy, Price::new(100).unwrap(), 5))
+            .unwrap();
+        assert_eq!(book.held_stop_count(), 0);
+        assert_eq!(
+            trades
+                .iter()
+                .map(|trade| trade.taker_id)
+                .collect::<Vec<_>>(),
+            vec![5, 5, 3]
+        );
+        assert_eq!(trades[2].quantity, 4);
+        assert_eq!(trades[2].price, Price::new(100).unwrap());
+    }
+
+    #[test]
+    fn sell_stop_triggers_on_print_through_stop() {
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 5))
+            .unwrap();
+        book.submit(order(2, Side::Buy, Price::new(95).unwrap(), 5))
+            .unwrap();
+        book.submit_stop_limit(stop(3, Side::Sell, 96, 95, 3))
+            .unwrap();
+        // Print at 100 is above the sell stop; no trigger.
+        book.submit(order(4, Side::Sell, Price::new(100).unwrap(), 5))
+            .unwrap();
+        assert_eq!(book.held_stop_count(), 1);
+        // Print at 95 is through the 96 stop; activates and fills at 95.
+        let trades = book
+            .submit(order(5, Side::Sell, Price::new(95).unwrap(), 1))
+            .unwrap();
+        assert_eq!(book.held_stop_count(), 0);
+        assert_eq!(
+            trades
+                .iter()
+                .map(|trade| trade.taker_id)
+                .collect::<Vec<_>>(),
+            vec![5, 3]
+        );
+        assert_eq!(trades[1].quantity, 3);
+    }
+
+    #[test]
+    fn stops_triggered_by_one_print_activate_in_submission_order() {
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 10))
+            .unwrap();
+        book.submit_stop_limit(stop(2, Side::Buy, 100, 100, 3))
+            .unwrap();
+        book.submit_stop_limit(stop(3, Side::Buy, 99, 100, 3))
+            .unwrap();
+        let trades = book
+            .submit(order(4, Side::Buy, Price::new(100).unwrap(), 1))
+            .unwrap();
+        assert_eq!(
+            trades
+                .iter()
+                .map(|trade| trade.taker_id)
+                .collect::<Vec<_>>(),
+            vec![4, 2, 3]
+        );
+    }
+
+    #[test]
+    fn triggered_stop_cascade_triggers_further_stops() {
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 5))
+            .unwrap();
+        book.submit(order(2, Side::Sell, Price::new(105).unwrap(), 5))
+            .unwrap();
+        book.submit_stop_limit(stop(3, Side::Buy, 100, 105, 8))
+            .unwrap();
+        book.submit_stop_limit(stop(4, Side::Buy, 105, 105, 2))
+            .unwrap();
+        let trades = book
+            .submit(order(5, Side::Buy, Price::new(100).unwrap(), 1))
+            .unwrap();
+        // Print 100 triggers stop 3, whose fill at 105 triggers stop 4.
+        assert_eq!(
+            trades
+                .iter()
+                .map(|trade| (trade.taker_id, trade.price.get(), trade.quantity))
+                .collect::<Vec<_>>(),
+            vec![(5, 100, 1), (3, 100, 4), (3, 105, 4), (4, 105, 1)]
+        );
+        assert_eq!(book.held_stop_count(), 0);
+        // Stop 4's unfilled lot rests as a bid at its limit.
+        assert_eq!(
+            book.best_bid(),
+            Some(Level {
+                price: Price::new(105).unwrap(),
+                quantity: 1,
+                order_count: 1
+            })
+        );
+    }
+
+    #[test]
+    fn stop_satisfied_by_last_print_activates_immediately() {
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 5))
+            .unwrap();
+        book.submit(order(2, Side::Buy, Price::new(100).unwrap(), 1))
+            .unwrap();
+        let trades = book
+            .submit_stop_limit(stop(3, Side::Buy, 100, 100, 2))
+            .unwrap();
+        assert_eq!(book.held_stop_count(), 0);
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].taker_id, 3);
+        assert_eq!(trades[0].quantity, 2);
+    }
+
+    #[test]
+    fn cancel_held_stop_and_duplicate_stop_id() {
+        let mut book = OrderBook::new();
+        book.submit_stop_limit(stop(1, Side::Buy, 100, 101, 3))
+            .unwrap();
+        assert_eq!(
+            book.submit_stop_limit(stop(1, Side::Sell, 90, 90, 1)),
+            Err(BookError::DuplicateOrderId(1))
+        );
+        assert_eq!(
+            book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 1)),
+            Err(BookError::DuplicateOrderId(1))
+        );
+        assert_eq!(
+            book.cancel(1),
+            Ok(CancelledOrder {
+                id: 1,
+                side: Side::Buy,
+                price: Price::new(101).unwrap(),
+                quantity: 3
+            })
+        );
+        assert_eq!(book.held_stop_count(), 0);
+        assert_eq!(book.cancel(1), Err(BookError::UnknownOrderId(1)));
+        assert_eq!(
+            book.submit_stop_limit(stop(2, Side::Buy, 100, 100, 0)),
+            Err(BookError::ZeroQuantity)
+        );
+    }
+
+    #[test]
+    fn observer_receives_stop_events_in_order() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let mut book = OrderBook::new_with_observer(RecordingObserver {
+            events: Arc::clone(&events),
+        });
+        book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 5))
+            .unwrap();
+        book.submit_stop_limit(stop(2, Side::Buy, 100, 100, 2))
+            .unwrap();
+        book.submit(order(3, Side::Buy, Price::new(100).unwrap(), 1))
+            .unwrap();
+        let events = events.lock().unwrap();
+        assert!(matches!(events[1], Event::NewStop(order) if order.id == 2));
+        assert!(matches!(events[2], Event::New(order) if order.id == 3));
+        assert!(matches!(events[3], Event::Trade(trade) if trade.taker_id == 3));
+        assert!(matches!(events[4], Event::StopTriggered { order_id: 2 }));
+        assert!(matches!(events[5], Event::Trade(trade) if trade.taker_id == 2));
     }
 }
