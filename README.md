@@ -22,10 +22,11 @@ the binary files match (303 bytes). It overwrites `buffered_writer.log` and
 - Highest bid / lowest ask executes first; equal prices execute in arrival order.
 - Fills execute at the resting maker's price. Partial fills retain queue priority;
   unfilled incoming quantity rests at its limit price.
-- Prices must be positive `NonZero<i64>` ticks; quantities must be nonzero `u64`
-  lots. Aggregate level quantities use `u128` to avoid overflow.
+- Prices and quantities are validated newtypes over `NonZero<i64>` ticks and
+  `NonZero<u64>` lots, so non-positive prices and zero quantities are
+  unrepresentable. Aggregate level quantities use `u128` to avoid overflow.
 - Order IDs cannot be reused, even after execution or cancellation. Invalid
-  price/quantity submissions do not reserve an ID.
+  prices/quantities fail at construction and do not reserve an ID.
 - Cancelling a resting order removes its remaining quantity. Unknown, cancelled,
   and fully executed IDs return `UnknownOrderId`.
 

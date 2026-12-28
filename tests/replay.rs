@@ -4,7 +4,7 @@ use std::{
 };
 
 use replay::{
-    Level, LimitOrder, OrderBook, Price, Side, StopLimitOrder,
+    Level, LimitOrder, OrderBook, Price, Quantity, Side, StopLimitOrder,
     observe::{BufferedFileObserver, Event, log_header, record_checksum},
     replay::{Record, ReplayError, decode, replay as replay_log, verify},
 };
@@ -23,7 +23,7 @@ fn order(id: u64, side: Side, price: i64, quantity: u64) -> LimitOrder {
         id,
         side,
         price: Price::new(price).unwrap(),
-        quantity,
+        quantity: Quantity::new(quantity).unwrap(),
     }
 }
 
@@ -33,7 +33,7 @@ fn run_script(book: &mut OrderBook) {
     assert_eq!(book.submit(order(3, Side::Buy, 100, 6)).unwrap().len(), 2);
     book.submit(order(4, Side::Sell, 101, 4)).unwrap();
     assert_eq!(book.submit(order(5, Side::Buy, 101, 2)).unwrap().len(), 1);
-    assert_eq!(book.cancel(4).unwrap().quantity, 4);
+    assert_eq!(book.cancel(4).unwrap().quantity.get(), 4);
     book.submit(order(6, Side::Buy, 99, 7)).unwrap();
 }
 
@@ -74,13 +74,13 @@ fn encode(records: &[Record]) -> Vec<u8> {
                     Side::Sell => 1,
                 });
                 bytes.extend_from_slice(&order.price.get().to_le_bytes());
-                bytes.extend_from_slice(&order.quantity.to_le_bytes());
+                bytes.extend_from_slice(&order.quantity.get().to_le_bytes());
             }
             Event::Trade(trade) => {
                 bytes.extend_from_slice(&trade.maker_id.to_le_bytes());
                 bytes.extend_from_slice(&trade.taker_id.to_le_bytes());
                 bytes.extend_from_slice(&trade.price.get().to_le_bytes());
-                bytes.extend_from_slice(&trade.quantity.to_le_bytes());
+                bytes.extend_from_slice(&trade.quantity.get().to_le_bytes());
             }
             Event::Cancel { order_id } => {
                 bytes.extend_from_slice(&order_id.to_le_bytes());
@@ -94,7 +94,7 @@ fn encode(records: &[Record]) -> Vec<u8> {
                 bytes.push(u8::from(new_price.is_some()));
                 bytes.extend_from_slice(&new_price.map_or(0, |price| price.get()).to_le_bytes());
                 bytes.push(u8::from(new_quantity.is_some()));
-                bytes.extend_from_slice(&new_quantity.unwrap_or(0).to_le_bytes());
+                bytes.extend_from_slice(&new_quantity.map_or(0, Quantity::get).to_le_bytes());
             }
             Event::NewStop(order) => {
                 bytes.extend_from_slice(&order.id.to_le_bytes());
@@ -104,7 +104,7 @@ fn encode(records: &[Record]) -> Vec<u8> {
                 });
                 bytes.extend_from_slice(&order.stop_price.get().to_le_bytes());
                 bytes.extend_from_slice(&order.limit_price.get().to_le_bytes());
-                bytes.extend_from_slice(&order.quantity.to_le_bytes());
+                bytes.extend_from_slice(&order.quantity.get().to_le_bytes());
             }
             Event::StopTriggered { order_id } => {
                 bytes.extend_from_slice(&order_id.to_le_bytes());
@@ -148,7 +148,7 @@ fn corrupted_trade_is_rejected() {
     let mut records = decode(&bytes).unwrap();
     for record in &mut records {
         if let Event::Trade(trade) = &mut record.event {
-            trade.quantity += 1;
+            trade.quantity = Quantity::new(trade.quantity.get() + 1).unwrap();
             break;
         }
     }
@@ -186,7 +186,7 @@ fn sequence_gap_and_amend_are_rejected() {
         event: Event::Amend {
             order_id: 1,
             new_price: None,
-            new_quantity: Some(1),
+            new_quantity: Some(Quantity::new(1).unwrap()),
         },
     });
     assert!(matches!(
@@ -203,14 +203,14 @@ fn seeded_session_replays() {
         let mut logged =
             OrderBook::new_with_observer(BufferedFileObserver::new(File::create(&path).unwrap()));
         let mut live = OrderBook::new();
-        let mut resting: Vec<LimitOrder> = Vec::new();
+        let mut resting: Vec<(LimitOrder, u64)> = Vec::new();
         for id in 1..=2000 {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
             if state % 5 == 0 && !resting.is_empty() {
                 let index = (state >> 16) as usize % resting.len();
                 let expected = resting.remove(index);
-                let cancelled = logged.cancel(expected.id).unwrap();
-                assert_eq!(live.cancel(expected.id).unwrap(), cancelled);
+                let cancelled = logged.cancel(expected.0.id).unwrap();
+                assert_eq!(live.cancel(expected.0.id).unwrap(), cancelled);
             } else {
                 let incoming = order(
                     id,
@@ -226,27 +226,24 @@ fn seeded_session_replays() {
                 assert_eq!(live.submit(incoming).unwrap(), trades);
                 let mut filled = 0;
                 for trade in &trades {
-                    filled += trade.quantity;
+                    filled += trade.quantity.get();
                     let index = resting
                         .iter()
-                        .position(|maker| maker.id == trade.maker_id)
+                        .position(|maker| maker.0.id == trade.maker_id)
                         .unwrap();
-                    resting[index].quantity -= trade.quantity;
-                    if resting[index].quantity == 0 {
+                    resting[index].1 -= trade.quantity.get();
+                    if resting[index].1 == 0 {
                         resting.remove(index);
                     }
                 }
-                if filled < incoming.quantity {
-                    resting.push(LimitOrder {
-                        quantity: incoming.quantity - filled,
-                        ..incoming
-                    });
+                if filled < incoming.quantity.get() {
+                    resting.push((incoming, incoming.quantity.get() - filled));
                 }
             }
         }
         for expected in resting {
-            let cancelled = logged.cancel(expected.id).unwrap();
-            assert_eq!(live.cancel(expected.id).unwrap(), cancelled);
+            let cancelled = logged.cancel(expected.0.id).unwrap();
+            assert_eq!(live.cancel(expected.0.id).unwrap(), cancelled);
         }
         let digest = live.digest();
         logged.finish().unwrap();
@@ -264,7 +261,7 @@ fn stop(id: u64, side: Side, stop_price: i64, limit_price: i64, quantity: u64) -
         side,
         stop_price: Price::new(stop_price).unwrap(),
         limit_price: Price::new(limit_price).unwrap(),
-        quantity,
+        quantity: Quantity::new(quantity).unwrap(),
     }
 }
 

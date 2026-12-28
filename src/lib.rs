@@ -47,7 +47,35 @@ impl std::fmt::Display for Price {
     }
 }
 
-pub type Quantity = u64;
+/// A nonzero quantity in integer lots. Zero quantities are
+/// unrepresentable; construction is the only validation point.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct Quantity(NonZero<u64>);
+
+impl Quantity {
+    pub const fn new(lots: u64) -> Result<Self, BookError> {
+        match NonZero::new(lots) {
+            Some(lots) => Ok(Self(lots)),
+            None => Err(BookError::ZeroQuantity),
+        }
+    }
+
+    pub const fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
+impl std::fmt::Debug for Quantity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl std::fmt::Display for Quantity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
 
 /// The side of an order.  A buy order matches the best ask; a sell order
 /// matches the best bid.
@@ -157,7 +185,7 @@ struct PriceLevel {
 struct RestingOrder {
     side: Side,
     price: Price,
-    remaining: Quantity,
+    remaining: u64,
 }
 
 /// A single-instrument continuous limit order book.
@@ -232,9 +260,6 @@ impl OrderBook {
         trades: &mut Vec<Trade>,
     ) -> Result<(), BookError> {
         self.check_observer()?;
-        if order.quantity == 0 {
-            return Err(BookError::ZeroQuantity);
-        }
         if !self.seen_order_ids.insert(order.id) {
             return Err(BookError::DuplicateOrderId(order.id));
         }
@@ -263,9 +288,6 @@ impl OrderBook {
         trades: &mut Vec<Trade>,
     ) -> Result<(), BookError> {
         self.check_observer()?;
-        if order.quantity == 0 {
-            return Err(BookError::ZeroQuantity);
-        }
         if !self.seen_order_ids.insert(order.id) {
             return Err(BookError::DuplicateOrderId(order.id));
         }
@@ -288,7 +310,7 @@ impl OrderBook {
     /// Match a limit order against the book, resting any remainder.
     /// Fills append to `trades`; publishing them is the caller's job.
     fn execute_limit(&mut self, order: LimitOrder, trades: &mut Vec<Trade>) {
-        let mut remaining = order.quantity;
+        let mut remaining = order.quantity.get();
         match order.side {
             Side::Buy => {
                 while remaining > 0 {
@@ -412,7 +434,7 @@ impl OrderBook {
             id,
             side: order.side,
             price: order.price,
-            quantity: order.remaining,
+            quantity: Quantity::new(order.remaining).expect("resting order quantity is nonzero"),
         })
     }
 
@@ -491,7 +513,7 @@ impl OrderBook {
             hash = mix_u64(hash, stop.side as u64);
             hash = mix_u64(hash, stop.stop_price.get() as u64);
             hash = mix_u64(hash, stop.limit_price.get() as u64);
-            hash = mix_u64(hash, stop.quantity);
+            hash = mix_u64(hash, stop.quantity.get());
         }
         hash = mix_u64(
             hash,
@@ -515,7 +537,7 @@ impl OrderBook {
         &mut self,
         taker_id: OrderId,
         price: Price,
-        remaining: &mut Quantity,
+        remaining: &mut u64,
         trades: &mut Vec<Trade>,
     ) {
         let maker_id = *self
@@ -536,7 +558,8 @@ impl OrderBook {
             maker_id,
             taker_id,
             price,
-            quantity: filled,
+            // Both sides are nonzero here, so the fill is too.
+            quantity: Quantity::new(filled).expect("fill quantity is nonzero"),
         });
 
         if maker.remaining == 0 {
@@ -548,7 +571,7 @@ impl OrderBook {
         &mut self,
         taker_id: OrderId,
         price: Price,
-        remaining: &mut Quantity,
+        remaining: &mut u64,
         trades: &mut Vec<Trade>,
     ) {
         let maker_id = *self
@@ -569,7 +592,8 @@ impl OrderBook {
             maker_id,
             taker_id,
             price,
-            quantity: filled,
+            // Both sides are nonzero here, so the fill is too.
+            quantity: Quantity::new(filled).expect("fill quantity is nonzero"),
         });
 
         if maker.remaining == 0 {
@@ -631,12 +655,12 @@ mod tests {
         }
     }
 
-    fn order(id: OrderId, side: Side, price: Price, quantity: Quantity) -> LimitOrder {
+    fn order(id: OrderId, side: Side, price: Price, quantity: u64) -> LimitOrder {
         LimitOrder {
             id,
             side,
             price,
-            quantity,
+            quantity: Quantity::new(quantity).unwrap(),
         }
     }
 
@@ -656,7 +680,7 @@ mod tests {
         assert!(matches!(events[0], Event::New(order) if order.id == 1));
         assert!(matches!(events[1], Event::New(order) if order.id == 2));
         assert!(matches!(events[2], Event::Trade(trade)
-            if trade.maker_id == 1 && trade.taker_id == 2 && trade.quantity == 1));
+            if trade.maker_id == 1 && trade.taker_id == 2 && trade.quantity.get() == 1));
         assert!(matches!(events[3], Event::Cancel { order_id: 1 }));
     }
 
@@ -686,7 +710,7 @@ mod tests {
             maker_id: 9,
             taker_id: 8,
             price,
-            quantity: 1,
+            quantity: Quantity::new(1).unwrap(),
         }];
 
         book.submit_into(order(1, Side::Buy, price, 2), &mut trades)
@@ -738,19 +762,19 @@ mod tests {
                     maker_id: 1,
                     taker_id: 4,
                     price: Price::new(101).unwrap(),
-                    quantity: 5
+                    quantity: Quantity::new(5).unwrap()
                 },
                 Trade {
                     maker_id: 2,
                     taker_id: 4,
                     price: Price::new(101).unwrap(),
-                    quantity: 4
+                    quantity: Quantity::new(4).unwrap()
                 },
                 Trade {
                     maker_id: 3,
                     taker_id: 4,
                     price: Price::new(102).unwrap(),
-                    quantity: 1
+                    quantity: Quantity::new(1).unwrap()
                 },
             ]
         );
@@ -781,7 +805,7 @@ mod tests {
                 maker_id: 1,
                 taker_id: 2,
                 price: Price::new(100).unwrap(),
-                quantity: 2
+                quantity: Quantity::new(2).unwrap()
             }]
         );
         assert_eq!(
@@ -808,7 +832,7 @@ mod tests {
                 id: 1,
                 side: Side::Buy,
                 price: Price::new(100).unwrap(),
-                quantity: 2
+                quantity: Quantity::new(2).unwrap()
             })
         );
         assert_eq!(
@@ -831,6 +855,13 @@ mod tests {
     }
 
     #[test]
+    fn quantity_rejects_zero_lots() {
+        assert_eq!(Quantity::new(0), Err(BookError::ZeroQuantity));
+        assert_eq!(Quantity::new(7).unwrap().get(), 7);
+        assert!(Quantity::new(6).unwrap() < Quantity::new(7).unwrap());
+    }
+
+    #[test]
     fn order_book_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<OrderBook>();
@@ -840,10 +871,8 @@ mod tests {
     #[test]
     fn rejects_invalid_or_reused_ids() {
         let mut book = OrderBook::new();
-        assert_eq!(
-            book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 0)),
-            Err(BookError::ZeroQuantity)
-        );
+        // Zero quantity fails at construction, before an ID is involved.
+        assert_eq!(Quantity::new(0), Err(BookError::ZeroQuantity));
         book.submit(order(1, Side::Buy, Price::new(100).unwrap(), 1))
             .unwrap();
         assert_eq!(
@@ -857,14 +886,14 @@ mod tests {
         side: Side,
         stop_price: i64,
         limit_price: i64,
-        quantity: Quantity,
+        quantity: u64,
     ) -> StopLimitOrder {
         StopLimitOrder {
             id,
             side,
             stop_price: Price::new(stop_price).unwrap(),
             limit_price: Price::new(limit_price).unwrap(),
-            quantity,
+            quantity: Quantity::new(quantity).unwrap(),
         }
     }
 
@@ -901,7 +930,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![5, 5, 3]
         );
-        assert_eq!(trades[2].quantity, 4);
+        assert_eq!(trades[2].quantity.get(), 4);
         assert_eq!(trades[2].price, Price::new(100).unwrap());
     }
 
@@ -930,7 +959,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![5, 3]
         );
-        assert_eq!(trades[1].quantity, 3);
+        assert_eq!(trades[1].quantity.get(), 3);
     }
 
     #[test]
@@ -972,7 +1001,7 @@ mod tests {
         assert_eq!(
             trades
                 .iter()
-                .map(|trade| (trade.taker_id, trade.price.get(), trade.quantity))
+                .map(|trade| (trade.taker_id, trade.price.get(), trade.quantity.get()))
                 .collect::<Vec<_>>(),
             vec![(5, 100, 1), (3, 100, 4), (3, 105, 4), (4, 105, 1)]
         );
@@ -1001,7 +1030,7 @@ mod tests {
         assert_eq!(book.held_stop_count(), 0);
         assert_eq!(trades.len(), 1);
         assert_eq!(trades[0].taker_id, 3);
-        assert_eq!(trades[0].quantity, 2);
+        assert_eq!(trades[0].quantity.get(), 2);
     }
 
     #[test]
@@ -1023,15 +1052,11 @@ mod tests {
                 id: 1,
                 side: Side::Buy,
                 price: Price::new(101).unwrap(),
-                quantity: 3
+                quantity: Quantity::new(3).unwrap()
             })
         );
         assert_eq!(book.held_stop_count(), 0);
         assert_eq!(book.cancel(1), Err(BookError::UnknownOrderId(1)));
-        assert_eq!(
-            book.submit_stop_limit(stop(2, Side::Buy, 100, 100, 0)),
-            Err(BookError::ZeroQuantity)
-        );
     }
 
     #[test]

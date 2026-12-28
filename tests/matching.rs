@@ -1,24 +1,22 @@
-use replay::{BookError, Level, LimitOrder, OrderBook, Price, Side, Trade};
+use replay::{BookError, Level, LimitOrder, OrderBook, Price, Quantity, Side, Trade};
 
 fn order(id: u64, side: Side, price: i64, quantity: u64) -> LimitOrder {
     LimitOrder {
         id,
         side,
         price: Price::new(price).unwrap(),
-        quantity,
+        quantity: Quantity::new(quantity).unwrap(),
     }
 }
 
 #[test]
 fn rejected_orders_do_not_reserve_ids_or_change_the_book() {
     let mut book = OrderBook::new();
-    // Non-positive prices fail at construction, before an ID is involved.
+    // Non-positive prices and zero quantities fail at construction,
+    // before an ID is involved.
     assert_eq!(Price::new(-1), Err(BookError::NonPositivePrice));
     assert_eq!(Price::new(0), Err(BookError::NonPositivePrice));
-    assert_eq!(
-        book.submit(order(1, Side::Buy, 100, 0)),
-        Err(BookError::ZeroQuantity)
-    );
+    assert_eq!(Quantity::new(0), Err(BookError::ZeroQuantity));
     book.submit(order(1, Side::Buy, 100, 1)).unwrap();
     book.submit(order(2, Side::Sell, 100, 1)).unwrap();
     assert_eq!(
@@ -39,29 +37,35 @@ fn aggregates_large_quantities_without_overflow() {
 
 // Independent reference: a flat arrival-ordered list, with a linear best-price
 // scan rather than the engine's maps and per-level queues.
+struct Resting {
+    order: LimitOrder,
+    remaining: u64,
+}
+
 #[derive(Default)]
-struct Reference(Vec<LimitOrder>);
+struct Reference(Vec<Resting>);
 
 impl Reference {
-    fn submit(&mut self, mut incoming: LimitOrder) -> Vec<Trade> {
+    fn submit(&mut self, incoming: LimitOrder) -> Vec<Trade> {
+        let mut remaining = incoming.quantity.get();
         let mut trades = Vec::new();
-        while incoming.quantity > 0 {
+        while remaining > 0 {
             let candidate = self
                 .0
                 .iter()
                 .enumerate()
                 .filter(|(_, maker)| {
-                    maker.side != incoming.side
+                    maker.order.side != incoming.side
                         && match incoming.side {
-                            Side::Buy => maker.price <= incoming.price,
-                            Side::Sell => maker.price >= incoming.price,
+                            Side::Buy => maker.order.price <= incoming.price,
+                            Side::Sell => maker.order.price >= incoming.price,
                         }
                 })
                 .min_by_key(|(index, maker)| {
                     (
                         match incoming.side {
-                            Side::Buy => i128::from(maker.price.get()),
-                            Side::Sell => -i128::from(maker.price.get()),
+                            Side::Buy => i128::from(maker.order.price.get()),
+                            Side::Sell => -i128::from(maker.order.price.get()),
                         },
                         *index,
                     )
@@ -69,21 +73,24 @@ impl Reference {
                 .map(|(index, _)| index);
             let Some(index) = candidate else { break };
             let maker = &mut self.0[index];
-            let quantity = maker.quantity.min(incoming.quantity);
+            let quantity = maker.remaining.min(remaining);
             trades.push(Trade {
-                maker_id: maker.id,
+                maker_id: maker.order.id,
                 taker_id: incoming.id,
-                price: maker.price,
-                quantity,
+                price: maker.order.price,
+                quantity: Quantity::new(quantity).unwrap(),
             });
-            maker.quantity -= quantity;
-            incoming.quantity -= quantity;
-            if maker.quantity == 0 {
+            maker.remaining -= quantity;
+            remaining -= quantity;
+            if maker.remaining == 0 {
                 self.0.remove(index);
             }
         }
-        if incoming.quantity > 0 {
-            self.0.push(incoming);
+        if remaining > 0 {
+            self.0.push(Resting {
+                order: incoming,
+                remaining,
+            });
         }
         trades
     }
@@ -92,8 +99,8 @@ impl Reference {
         let price = self
             .0
             .iter()
-            .filter(|order| order.side == side)
-            .map(|order| order.price)
+            .filter(|resting| resting.order.side == side)
+            .map(|resting| resting.order.price)
             .reduce(|a, b| match side {
                 Side::Buy => a.max(b),
                 Side::Sell => a.min(b),
@@ -101,11 +108,11 @@ impl Reference {
         let orders: Vec<_> = self
             .0
             .iter()
-            .filter(|order| order.side == side && order.price == price)
+            .filter(|resting| resting.order.side == side && resting.order.price == price)
             .collect();
         Some(Level {
             price,
-            quantity: orders.iter().map(|o| u128::from(o.quantity)).sum(),
+            quantity: orders.iter().map(|o| u128::from(o.remaining)).sum(),
             order_count: orders.len(),
         })
     }
@@ -122,10 +129,14 @@ fn seeded_sessions_match_a_reference_model() {
             if state % 5 == 0 && !reference.0.is_empty() {
                 let index = (state >> 16) as usize % reference.0.len();
                 let expected = reference.0.remove(index);
-                let cancelled = book.cancel(expected.id).unwrap();
+                let cancelled = book.cancel(expected.order.id).unwrap();
                 assert_eq!(
-                    (cancelled.side, cancelled.price, cancelled.quantity),
-                    (expected.side, expected.price, expected.quantity)
+                    (cancelled.side, cancelled.price, cancelled.quantity.get()),
+                    (
+                        expected.order.side,
+                        expected.order.price,
+                        expected.remaining
+                    )
                 );
             } else {
                 let incoming = order(
@@ -153,8 +164,8 @@ fn seeded_sessions_match_a_reference_model() {
         }
         // Drain every remaining order to verify deep quantities as well as top of book.
         for expected in reference.0 {
-            let cancelled = book.cancel(expected.id).unwrap();
-            assert_eq!(cancelled.quantity, expected.quantity);
+            let cancelled = book.cancel(expected.order.id).unwrap();
+            assert_eq!(cancelled.quantity.get(), expected.remaining);
         }
         assert_eq!(book.resting_order_count(), 0);
     }

@@ -11,7 +11,7 @@ use std::io;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    BookError, LimitOrder, OrderBook, Price, Side, StopLimitOrder, Trade,
+    BookError, LimitOrder, OrderBook, Price, Quantity, Side, StopLimitOrder, Trade,
     observe::{Event, LOG_HEADER_LEN, LOG_MAGIC, Observer, TimedEvent, record_checksum},
 };
 
@@ -32,6 +32,7 @@ pub enum ReplayError {
     InvalidTag(u8),
     InvalidSide(u8),
     NonPositivePrice,
+    ZeroQuantity,
     ChecksumMismatch { sequence: u64 },
     SequenceGap { expected: u64, found: u64 },
     UnexpectedTrade(Trade),
@@ -60,6 +61,7 @@ impl std::fmt::Display for ReplayError {
             Self::InvalidTag(tag) => write!(f, "unknown record tag {tag}"),
             Self::InvalidSide(side) => write!(f, "unknown side {side}"),
             Self::NonPositivePrice => write!(f, "record price must be positive"),
+            Self::ZeroQuantity => write!(f, "record quantity must be nonzero"),
             Self::ChecksumMismatch { sequence } => write!(
                 f,
                 "record {sequence} failed its checksum; the log is corrupted"
@@ -278,6 +280,11 @@ impl<'a> Cursor<'a> {
         Price::new(value).map_err(|_| ReplayError::NonPositivePrice)
     }
 
+    fn quantity(&mut self) -> Result<Quantity, ReplayError> {
+        let value = self.u64()?;
+        Quantity::new(value).map_err(|_| ReplayError::ZeroQuantity)
+    }
+
     fn side(&mut self) -> Result<Side, ReplayError> {
         match self.u8()? {
             0 => Ok(Side::Buy),
@@ -302,7 +309,7 @@ impl<'a> Cursor<'a> {
                 let id = self.u64()?;
                 let side = self.side()?;
                 let price = self.price()?;
-                let quantity = self.u64()?;
+                let quantity = self.quantity()?;
                 Event::New(LimitOrder {
                     id,
                     side,
@@ -315,7 +322,7 @@ impl<'a> Cursor<'a> {
                 let side = self.side()?;
                 let stop_price = self.price()?;
                 let limit_price = self.price()?;
-                let quantity = self.u64()?;
+                let quantity = self.quantity()?;
                 Event::NewStop(StopLimitOrder {
                     id,
                     side,
@@ -331,7 +338,7 @@ impl<'a> Cursor<'a> {
                 let maker_id = self.u64()?;
                 let taker_id = self.u64()?;
                 let price = self.price()?;
-                let quantity = self.u64()?;
+                let quantity = self.quantity()?;
                 Event::Trade(Trade {
                     maker_id,
                     taker_id,
@@ -353,10 +360,15 @@ impl<'a> Cursor<'a> {
                 } else {
                     None
                 };
+                let new_quantity = if has_quantity {
+                    Some(Quantity::new(quantity).map_err(|_| ReplayError::ZeroQuantity)?)
+                } else {
+                    None
+                };
                 Event::Amend {
                     order_id,
                     new_price,
-                    new_quantity: has_quantity.then_some(quantity),
+                    new_quantity,
                 }
             }
             tag => return Err(ReplayError::InvalidTag(tag)),
@@ -485,6 +497,24 @@ mod tests {
     }
 
     #[test]
+    fn zero_record_quantity_fails_decode_and_replay() {
+        let mut amend_payload = 1_u64.to_le_bytes().to_vec();
+        amend_payload.push(0);
+        amend_payload.extend_from_slice(&0_i64.to_le_bytes());
+        amend_payload.push(1);
+        amend_payload.extend_from_slice(&0_u64.to_le_bytes());
+        for bytes in [
+            log(vec![record(1, 0, &new_payload(1, 0, 100, 0))]),
+            log(vec![record(5, 0, &stop_payload(1, 0, 100, 101, 0))]),
+            log(vec![record(2, 0, &trade_payload(1, 2, 100, 0))]),
+            log(vec![record(4, 0, &amend_payload)]),
+        ] {
+            assert!(matches!(decode(&bytes), Err(ReplayError::ZeroQuantity)));
+            assert!(matches!(replay(&bytes), Err(ReplayError::ZeroQuantity)));
+        }
+    }
+
+    #[test]
     fn sequence_gap_is_rejected() {
         let bytes = log(vec![
             record(1, 0, &new_payload(1, 0, 100, 5)),
@@ -547,7 +577,7 @@ mod tests {
         assert_eq!(records[0].sequence, 0);
         assert!(matches!(records[0].event, Event::New(order) if order.id == 1));
         assert!(matches!(records[2].event, Event::Trade(trade)
-            if trade.maker_id == 1 && trade.taker_id == 2 && trade.quantity == 1));
+            if trade.maker_id == 1 && trade.taker_id == 2 && trade.quantity.get() == 1));
         assert!(matches!(records[3].event, Event::Cancel { order_id: 1 }));
         assert_eq!(records[3].sequence, 3);
     }
@@ -561,7 +591,7 @@ mod tests {
         let records = decode(&bytes).unwrap();
         assert!(matches!(records[0].event, Event::NewStop(order)
             if order.id == 1 && order.stop_price.get() == 100
-                && order.limit_price.get() == 101 && order.quantity == 3));
+                && order.limit_price.get() == 101 && order.quantity.get() == 3));
         assert!(matches!(
             records[1].event,
             Event::StopTriggered { order_id: 1 }

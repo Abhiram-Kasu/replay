@@ -7,7 +7,7 @@ use std::{
 
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use replay::{
-    LimitOrder, OrderBook, Price, Side,
+    LimitOrder, OrderBook, Price, Quantity, Side,
     observe::{BufferedFileObserver, MemoryMappedFileObserver, Observer},
 };
 
@@ -25,7 +25,7 @@ fn submit_crossing_orders(book: &mut OrderBook) {
             id: sell_id,
             side: Side::Sell,
             price,
-            quantity: 1,
+            quantity: Quantity::new(1).unwrap(),
         })
         .unwrap();
 
@@ -34,7 +34,7 @@ fn submit_crossing_orders(book: &mut OrderBook) {
                 id: buy_id,
                 side: Side::Buy,
                 price,
-                quantity: 1,
+                quantity: Quantity::new(1).unwrap(),
             })
             .unwrap();
         assert_eq!(trades.len(), 1);

@@ -6,7 +6,7 @@ use std::{
 };
 
 use replay::{
-    LimitOrder, OrderBook, Price, Side, Trade,
+    LimitOrder, OrderBook, Price, Quantity, Side, Trade,
     observe::{BufferedFileObserver, ConsoleLogger, MemoryMappedFileObserver, MultiObserver},
 };
 
@@ -41,14 +41,14 @@ fn main() -> Result<(), Box<dyn Error>> {
             id,
             side: Side::Sell,
             price,
-            quantity,
+            quantity: Quantity::new(quantity)?,
         })?;
     }
     let trades = book.submit(LimitOrder {
         id: 3,
         side: Side::Buy,
         price,
-        quantity: 6,
+        quantity: Quantity::new(6)?,
     })?;
     assert_eq!(
         trades,
@@ -57,18 +57,18 @@ fn main() -> Result<(), Box<dyn Error>> {
                 maker_id: 1,
                 taker_id: 3,
                 price,
-                quantity: 5
+                quantity: Quantity::new(5).unwrap()
             },
             Trade {
                 maker_id: 2,
                 taker_id: 3,
                 price,
-                quantity: 1
+                quantity: Quantity::new(1).unwrap()
             },
         ]
     );
     assert_eq!(book.best_ask().unwrap().quantity, 2);
-    assert_eq!(book.cancel(2)?.quantity, 2);
+    assert_eq!(book.cancel(2)?.quantity.get(), 2);
     assert_eq!(book.resting_order_count(), 0);
     book.finish()?;
     let bytes = fs::read(&buffered_path)?;

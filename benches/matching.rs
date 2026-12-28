@@ -1,7 +1,7 @@
 use std::hint::black_box;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
-use replay::{LimitOrder, OrderBook, Price, Side};
+use replay::{LimitOrder, OrderBook, Price, Quantity, Side};
 
 const ORDERS: u64 = 10_000;
 
@@ -12,7 +12,7 @@ fn resting_book(side: Side) -> OrderBook {
             id,
             side,
             price: Price::new(100 + (id % 100) as i64).unwrap(),
-            quantity: 1,
+            quantity: Quantity::new(1).unwrap(),
         })
         .unwrap();
     }
@@ -50,7 +50,7 @@ fn matching_benchmarks(c: &mut Criterion) {
                             id: ORDERS + 1,
                             side: taker_side,
                             price: Price::new(price).unwrap(),
-                            quantity: ORDERS,
+                            quantity: Quantity::new(ORDERS).unwrap(),
                         })
                         .unwrap(),
                     )
@@ -70,7 +70,7 @@ fn matching_benchmarks(c: &mut Criterion) {
                         id: ORDERS + 1,
                         side: Side::Buy,
                         price: Price::new(199).unwrap(),
-                        quantity: ORDERS,
+                        quantity: Quantity::new(ORDERS).unwrap(),
                     },
                     &mut trades,
                 )

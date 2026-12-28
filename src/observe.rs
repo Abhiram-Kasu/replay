@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use memmap2::{MmapMut, MmapOptions};
 
 use crate::worker::Worker;
-use crate::{LimitOrder, Price, StopLimitOrder, Trade};
+use crate::{LimitOrder, Price, Quantity, StopLimitOrder, Trade};
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub enum Event {
     New(LimitOrder),
@@ -24,7 +24,7 @@ pub enum Event {
     Amend {
         order_id: u64,
         new_price: Option<Price>,
-        new_quantity: Option<u64>,
+        new_quantity: Option<Quantity>,
     },
 }
 /// Versioned log format: every file starts with this header, then records.
@@ -113,7 +113,7 @@ impl TimedEvent {
                         crate::Side::Sell => 1,
                     });
                     writer.i64(order.price.get());
-                    writer.u64(order.quantity);
+                    writer.u64(order.quantity.get());
                 }
                 Event::NewStop(order) => {
                     writer.u8(5);
@@ -126,7 +126,7 @@ impl TimedEvent {
                     });
                     writer.i64(order.stop_price.get());
                     writer.i64(order.limit_price.get());
-                    writer.u64(order.quantity);
+                    writer.u64(order.quantity.get());
                 }
                 Event::StopTriggered { order_id } => {
                     writer.u8(6);
@@ -141,7 +141,7 @@ impl TimedEvent {
                     writer.u64(trade.maker_id);
                     writer.u64(trade.taker_id);
                     writer.i64(trade.price.get());
-                    writer.u64(trade.quantity);
+                    writer.u64(trade.quantity.get());
                 }
                 Event::Cancel { order_id } => {
                     writer.u8(3);
@@ -161,7 +161,7 @@ impl TimedEvent {
                     writer.u8(u8::from(new_price.is_some()));
                     writer.i64(new_price.map_or(0, Price::get));
                     writer.u8(u8::from(new_quantity.is_some()));
-                    writer.u64(new_quantity.unwrap_or(0));
+                    writer.u64(new_quantity.map_or(0, Quantity::get));
                 }
             }
             writer.len()
@@ -490,26 +490,26 @@ mod tests {
                 id: 1,
                 side: Side::Buy,
                 price,
-                quantity: 7,
+                quantity: Quantity::new(7).unwrap(),
             }),
             Event::New(LimitOrder {
                 id: 2,
                 side: Side::Sell,
                 price,
-                quantity: 3,
+                quantity: Quantity::new(3).unwrap(),
             }),
             Event::Trade(Trade {
                 maker_id: 1,
                 taker_id: 2,
                 price,
-                quantity: 3,
+                quantity: Quantity::new(3).unwrap(),
             }),
             Event::NewStop(StopLimitOrder {
                 id: 3,
                 side: Side::Buy,
                 stop_price: price,
                 limit_price: price,
-                quantity: 2,
+                quantity: Quantity::new(2).unwrap(),
             }),
             Event::StopTriggered { order_id: 3 },
             Event::Cancel { order_id: 1 },
@@ -521,7 +521,7 @@ mod tests {
             Event::Amend {
                 order_id: 2,
                 new_price: Some(price),
-                new_quantity: Some(4),
+                new_quantity: Some(Quantity::new(4).unwrap()),
             },
         ];
         let mut expected = log_header().to_vec();
@@ -565,7 +565,7 @@ mod tests {
                 id: 9,
                 side: Side::Sell,
                 price: Price::new(123).unwrap(),
-                quantity: 7,
+                quantity: Quantity::new(7).unwrap(),
             }),
         };
         let mut output = [0; TimedEvent::MAX_BINARY_LEN];
@@ -631,7 +631,7 @@ mod tests {
                 id: 1,
                 side: Side::Buy,
                 price: Price::new(100).unwrap(),
-                quantity: 1,
+                quantity: Quantity::new(1).unwrap(),
             })
             .into();
             observer.log(&event).unwrap();
