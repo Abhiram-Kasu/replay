@@ -144,7 +144,9 @@ pub fn decode(data: &[u8]) -> Result<Vec<Record>, ReplayError> {
         data,
         offset: LOG_HEADER_LEN,
     };
-    let mut records = Vec::new();
+    // 37 bytes is the smallest record (Cancel/StopTriggered), so this
+    // capacity holds every record without growing.
+    let mut records = Vec::with_capacity((data.len() - LOG_HEADER_LEN) / 37);
     let mut expected_sequence = 0;
     while cursor.offset < data.len() {
         records.push(cursor.record(expected_sequence, version)?);
@@ -170,11 +172,14 @@ pub fn replay(data: &[u8]) -> Result<ReplayedBook, ReplayError> {
     let mut book = OrderBook::new_with_observer(RecordingObserver(Arc::clone(&produced)));
     let mut index = 0;
     let mut trades_verified = 0;
+    // Cleared per command, so both buffers keep their capacity.
+    let mut trades = Vec::new();
     while index < records.len() {
         let record = records[index];
+        trades.clear();
         match record.event {
-            Event::New(order) => book.submit(order).map(|_| ())?,
-            Event::NewStop(order) => book.submit_stop_limit(order).map(|_| ())?,
+            Event::New(order) => book.submit_into(order, &mut trades)?,
+            Event::NewStop(order) => book.submit_stop_limit_into(order, &mut trades)?,
             Event::Cancel { order_id } => book.cancel(order_id).map(|_| ())?,
             Event::Trade(trade) => return Err(ReplayError::UnexpectedTrade(trade)),
             Event::StopTriggered { order_id } => {
@@ -184,8 +189,8 @@ pub fn replay(data: &[u8]) -> Result<ReplayedBook, ReplayError> {
         }
         index += 1;
         // The command republishes itself first; the rest are its outputs.
-        let outputs: Vec<Event> = produced.lock().unwrap().drain(..).skip(1).collect();
-        for expected in outputs {
+        let mut produced = produced.lock().unwrap();
+        for &expected in produced.iter().skip(1) {
             let Some(next) = records.get(index) else {
                 return Err(missing_output(expected));
             };
@@ -208,6 +213,7 @@ pub fn replay(data: &[u8]) -> Result<ReplayedBook, ReplayError> {
             }
             index += 1;
         }
+        produced.clear();
     }
     Ok(ReplayedBook {
         digest: book.digest(),

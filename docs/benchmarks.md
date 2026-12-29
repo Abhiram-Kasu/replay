@@ -3,8 +3,9 @@
 ```bash
 cargo bench --bench observers
 cargo bench --bench matching
+cargo bench --bench replay
 # Compile and exercise each workload once, without collecting timings:
-cargo bench --bench observers --bench matching -- --test
+cargo bench --bench observers --bench matching --bench replay -- --test
 ```
 
 Criterion 0.5 uses release optimization, 100 samples, a 3-second warm-up, and a
@@ -42,6 +43,16 @@ destroys the empty book. Sweeps start with 10,000 resting makers across 100 leve
 then submit one crossing 10,000-lot taker, generating 10,000 fills. Sweep timing
 includes book destruction; Criterion drops the returned fill vector outside the
 timed region. These batch workloads are not individual order latency measurements.
+
+## Replay / recovery
+
+Log generation happens once, outside the timed region; each iteration replays
+the in-memory bytes, including decode, re-execution, output verification, and
+destruction of the rebuilt book. Both workloads log 30,000 records, so
+throughput is records/sec. Crossing pairs submit 10,000 sell/buy pairs at 100
+ticks (20,000 New records, 10,000 Trades, book ends empty). Rest/cancel rests
+15,000 unit bids across 100 levels, then cancels them in arrival order (15,000
+New and 15,000 Cancel records, no trades).
 
 ## Representative run
 

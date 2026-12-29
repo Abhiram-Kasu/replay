@@ -18,4 +18,4 @@ jobs:
       - run: cargo fmt --check
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo bench --locked --bench observers --bench matching -- --test
+      - run: cargo bench --locked --bench observers --bench matching --bench replay -- --test

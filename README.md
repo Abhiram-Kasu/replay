@@ -61,6 +61,7 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo bench --bench observers
 cargo bench --bench matching
+cargo bench --bench replay
 ```
 
 Tests include price/FIFO rules, partial fills, cancellation, validation, large
@@ -70,7 +71,9 @@ CI runs checks and benchmark smoke tests on Linux and macOS.
 
 The observer benchmark compares 10,000 crossing pairs with no observer, buffered
 output, and mmap output. Matching benchmarks cover 10,000 resting orders,
-cancellations, and sweeps over 100 levels. See [methodology and measured results](docs/benchmarks.md).
+cancellations, and sweeps over 100 levels. The replay benchmark measures
+verified log recovery (decode, re-execution, and trade checking) in
+records/sec. See [methodology and measured results](docs/benchmarks.md).
 On macOS, `./scripts/profile_mmap.sh` records the mmap workload in Instruments.
 
 ## Scope

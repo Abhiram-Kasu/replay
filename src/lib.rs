@@ -204,6 +204,8 @@ pub struct OrderBook {
     /// Held stop-limit orders in submission order, which is also their
     /// activation order when one print triggers several.
     held_stops: VecDeque<StopLimitOrder>,
+    /// Reused by `drain_prints` so a triggering print does not allocate.
+    triggered_scratch: Vec<StopLimitOrder>,
     last_trade_price: Option<Price>,
     /// IDs are never reused, including when an order fully executes instead
     /// of becoming a resting order.  This makes an event stream unambiguous.
@@ -369,12 +371,13 @@ impl OrderBook {
         first_fill: usize,
     ) -> Result<(), BookError> {
         let mut print_index = first_fill;
+        let mut triggered = std::mem::take(&mut self.triggered_scratch);
         while print_index < trades.len() {
             let print = trades[print_index];
             print_index += 1;
             self.last_trade_price = Some(print.price);
             self.publish(Event::Trade(print))?;
-            let mut triggered = Vec::new();
+            triggered.clear();
             self.held_stops.retain(|stop| {
                 if stop.triggered_by(print.price) {
                     triggered.push(*stop);
@@ -383,10 +386,11 @@ impl OrderBook {
                     true
                 }
             });
-            for stop in triggered {
+            for stop in triggered.drain(..) {
                 self.activate_stop(stop, trades)?;
             }
         }
+        self.triggered_scratch = triggered;
         Ok(())
     }
 
@@ -738,6 +742,30 @@ mod tests {
             .unwrap();
         assert_eq!(trades.len(), 1);
         assert_eq!(trades[0].taker_id, 3);
+        assert_eq!(trades.capacity(), capacity);
+    }
+
+    #[test]
+    fn submit_stop_limit_into_reuses_buffer() {
+        let mut book = OrderBook::new();
+        book.submit(order(1, Side::Sell, Price::new(100).unwrap(), 5))
+            .unwrap();
+        book.submit(order(2, Side::Buy, Price::new(100).unwrap(), 1))
+            .unwrap();
+
+        // Last print satisfies the stop, so it activates on submit.
+        let mut trades = Vec::new();
+        book.submit_stop_limit_into(stop(3, Side::Buy, 100, 100, 2), &mut trades)
+            .unwrap();
+        let capacity = trades.capacity();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].taker_id, 3);
+
+        trades.clear();
+        book.submit_stop_limit_into(stop(4, Side::Buy, 100, 100, 1), &mut trades)
+            .unwrap();
+        assert_eq!(trades.len(), 1);
+        assert_eq!(trades[0].taker_id, 4);
         assert_eq!(trades.capacity(), capacity);
     }
 
