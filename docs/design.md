@@ -45,10 +45,17 @@ wall-clock timestamps are neither a monotonic clock nor a unique ordering key.
 Workers have exclusive ownership of BufWriter or MmapMut; there is no mmap lock
 on the matching path. The mapping grows by 1.5x, or enough for the next record.
 
-`Observer::log` acknowledges enqueueing, not persistence. `Observer::finish`
-closes the channel, drains the queue, joins the worker, and reports its first
-write/flush error. Finalization is attempted even after a write error. MultiObserver
-finishes every child even if one fails. Successful mmap completion flushes the
+`Observer::log` acknowledges enqueueing, not persistence. `Observer::flush` is a
+barrier on the same FIFO channel: every event queued before it is processed and
+the sink flushed (buffered writer to the OS, mmap map flush without truncating
+the grown file, console to stdout) before it returns, and the observer stays
+usable after success. `OrderBook::flush` exposes that barrier mid-session.
+`Observer::finish` closes the channel, drains the queue, joins the worker, and
+reports its first write/flush error. Finalization is attempted even after a
+write or flush error, and the first failure wins: after one, built-in observers
+are fail-stop and later log/flush/finish calls report that error, as do later
+book commands. MultiObserver flushes and finishes every child even if one
+fails. Successful mmap completion flushes the
 map, publishes its logical size once, and truncates the backing file after the
 mapping is dropped. Repeated completion calls are supported; logging after
 completion returns an error. Drop joins workers but cannot report errors.

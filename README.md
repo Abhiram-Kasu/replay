@@ -48,9 +48,12 @@ queues a copy of the event; each worker owns its writer. A submit publishes `New
 followed by one `Trade` for each fill. Cancel publishes only on success. File
 observers share the [binary layout](docs/design.md).
 
-Call `book.finish()?` to drain workers and check write/flush errors. Drop performs
-best-effort cleanup. A detected observer error stops subsequent commands; it does
-not roll back an already applied command. This is a simulation logging pipeline,
+Call `book.flush()?` mid-session to drain queued events and flush observer sinks
+without closing them; the book stays usable after a successful flush, and an
+asynchronous write error surfaces there instead of at the end. Call
+`book.finish()?` to close the observers and check final write/flush errors. Drop
+performs best-effort cleanup. A detected observer error stops subsequent commands;
+it does not roll back an already applied command. This is a simulation logging pipeline,
 not a durable transactional journal. See [failure handling and limits](docs/design.md).
 
 ## Validation and measurement

@@ -442,6 +442,31 @@ impl OrderBook {
         })
     }
 
+    /// Drain the observer queue and flush its sink mid-session,
+    /// surfacing asynchronous write errors now instead of at
+    /// [`finish`](Self::finish). The book stays usable after a
+    /// successful flush. A failure is fail-stop like a publishing
+    /// failure: it is latched, and later commands, flushes, and
+    /// `finish` report that first error. Already-applied commands
+    /// are not rolled back.
+    pub fn flush(&mut self) -> Result<(), BookError> {
+        // Attempt the drain even after an earlier failure, so healthy
+        // observers in a fan-out still flush; the first error wins.
+        let completion = self
+            .observer
+            .as_mut()
+            .map_or(Ok(()), |observer| observer.flush());
+        self.check_observer()?;
+        match completion {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let message = error.to_string();
+                self.observer_failure = Some(message.clone());
+                Err(BookError::ObserverFailure(message))
+            }
+        }
+    }
+
     /// Consume the book, drain observer queues, and report asynchronous errors.
     /// Call this to verify successful output; dropping the book is best-effort.
     pub fn finish(mut self) -> Result<(), BookError> {
@@ -1105,5 +1130,84 @@ mod tests {
         assert!(matches!(events[3], Event::Trade(trade) if trade.taker_id == 3));
         assert!(matches!(events[4], Event::StopTriggered { order_id: 2 }));
         assert!(matches!(events[5], Event::Trade(trade) if trade.taker_id == 2));
+    }
+
+    #[test]
+    fn flush_drains_observer_and_book_stays_usable() {
+        struct FlushObserver {
+            events: Arc<Mutex<Vec<Event>>>,
+            flushes: Arc<Mutex<usize>>,
+        }
+        impl Observer for FlushObserver {
+            fn log(
+                &mut self,
+                event: &observe::TimedEvent,
+            ) -> Result<(), Box<dyn std::error::Error>> {
+                self.events.lock().unwrap().push(event.event());
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+                *self.flushes.lock().unwrap() += 1;
+                Ok(())
+            }
+        }
+
+        assert_eq!(OrderBook::new().flush(), Ok(()));
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let flushes = Arc::new(Mutex::new(0));
+        let mut book = OrderBook::new_with_observer(FlushObserver {
+            events: Arc::clone(&events),
+            flushes: Arc::clone(&flushes),
+        });
+        let price = Price::new(100).unwrap();
+        book.submit(order(1, Side::Sell, price, 2)).unwrap();
+        book.flush().unwrap();
+        assert_eq!(events.lock().unwrap().len(), 1);
+        assert_eq!(*flushes.lock().unwrap(), 1);
+
+        let trades = book.submit(order(2, Side::Buy, price, 1)).unwrap();
+        assert_eq!(trades.len(), 1);
+        book.flush().unwrap();
+        book.cancel(1).unwrap();
+        book.flush().unwrap();
+        assert_eq!(*flushes.lock().unwrap(), 3);
+        {
+            let events = events.lock().unwrap();
+            assert!(matches!(events[1], Event::New(order) if order.id == 2));
+            assert!(matches!(events[2], Event::Trade(trade) if trade.taker_id == 2));
+            assert!(matches!(events[3], Event::Cancel { order_id: 1 }));
+        }
+        book.finish().unwrap();
+    }
+
+    #[test]
+    fn flush_failure_is_fail_stop_and_first_error_wins() {
+        struct FailingFlush;
+        impl Observer for FailingFlush {
+            fn log(&mut self, _: &observe::TimedEvent) -> Result<(), Box<dyn std::error::Error>> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+                Err(std::io::Error::other("flush failed").into())
+            }
+            fn finish(&mut self) -> Result<(), Box<dyn std::error::Error>> {
+                Err(std::io::Error::other("finish failed").into())
+            }
+        }
+
+        let mut book = OrderBook::new_with_observer(FailingFlush);
+        let price = Price::new(100).unwrap();
+        book.submit(order(1, Side::Sell, price, 2)).unwrap();
+        let expected = BookError::ObserverFailure("flush failed".into());
+        assert_eq!(book.flush(), Err(expected.clone()));
+        // The applied order is not rolled back, but nothing else runs.
+        assert_eq!(book.resting_order_count(), 1);
+        assert_eq!(
+            book.submit(order(2, Side::Buy, price, 1)),
+            Err(expected.clone())
+        );
+        assert_eq!(book.cancel(1), Err(expected.clone()));
+        assert_eq!(book.flush(), Err(expected.clone()));
+        assert_eq!(book.finish(), Err(expected));
     }
 }

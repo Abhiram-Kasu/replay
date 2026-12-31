@@ -190,3 +190,61 @@ fn observer_failure_stops_subsequent_commands_without_panicking() {
     assert_eq!(book.resting_order_count(), 0);
     assert!(book.finish().is_err());
 }
+
+fn temp_path(label: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "replay-{label}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+#[test]
+fn flush_drains_async_observer_mid_session_and_book_continues() {
+    use replay::observe::BufferedFileObserver;
+    use std::fs::{self, File};
+
+    let path = temp_path("book-flush");
+    let mut book =
+        OrderBook::new_with_observer(BufferedFileObserver::new(File::create(&path).unwrap()));
+    book.submit(order(1, Side::Sell, 100, 2)).unwrap();
+    book.flush().unwrap();
+    // Header plus one New record reached the file mid-session.
+    assert_eq!(fs::metadata(&path).unwrap().len(), 6 + 54);
+
+    let trades = book.submit(order(2, Side::Buy, 100, 1)).unwrap();
+    assert_eq!(trades.len(), 1);
+    book.flush().unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 6 + 54 + 54 + 61);
+
+    book.cancel(1).unwrap();
+    book.flush().unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 6 + 54 + 54 + 61 + 37);
+    book.finish().unwrap();
+    assert_eq!(fs::metadata(&path).unwrap().len(), 6 + 54 + 54 + 61 + 37);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn flush_surfaces_async_write_error_mid_session() {
+    use replay::observe::BufferedFileObserver;
+    use std::fs::{self, File};
+
+    let path = temp_path("book-flush-readonly");
+    File::create(&path).unwrap();
+    // Read-only handle: the queued event buffers in userspace, so the
+    // failure only exists asynchronously until flush forces it out.
+    let mut book =
+        OrderBook::new_with_observer(BufferedFileObserver::new(File::open(&path).unwrap()));
+    book.submit(order(1, Side::Sell, 100, 2)).unwrap();
+    let expected = book.flush().unwrap_err();
+    assert!(matches!(expected, BookError::ObserverFailure(_)));
+    assert_eq!(
+        book.submit(order(2, Side::Buy, 100, 1)),
+        Err(expected.clone())
+    );
+    assert_eq!(book.flush(), Err(expected.clone()));
+    assert_eq!(book.finish(), Err(expected));
+    fs::remove_file(path).unwrap();
+}

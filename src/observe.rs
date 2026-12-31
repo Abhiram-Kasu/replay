@@ -219,6 +219,16 @@ impl Display for TimedEvent {
 pub trait Observer: Send {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>>;
 
+    /// Drain events queued before this call and flush the sink, without
+    /// closing the observer: it stays usable after a successful flush.
+    /// The first failure wins; built-in observers are fail-stop after
+    /// one, so later `log`/`flush`/`finish` report that same error.
+    /// The default suits synchronous observers with nothing queued;
+    /// observers with a queue must override it with a real barrier.
+    fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+        Ok(())
+    }
+
     /// Close the observer, drain queued events and report write/flush failures.
     /// Built-in observers support repeated calls. Drop is best-effort only.
     fn finish(&mut self) -> Result<(), Box<dyn Error>> {
@@ -239,9 +249,11 @@ impl ConsoleLogger {
 impl Default for ConsoleLogger {
     fn default() -> Self {
         Self {
-            worker: Worker::new(move |event| {
-                writeln!(io::stdout().lock(), "[ConsoleLogger] {event}")
-            }),
+            worker: Worker::with_state(
+                (),
+                move |_, event| writeln!(io::stdout().lock(), "[ConsoleLogger] {event}"),
+                |_| io::stdout().lock().flush(),
+            ),
         }
     }
 }
@@ -249,6 +261,11 @@ impl Default for ConsoleLogger {
 impl Observer for ConsoleLogger {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
         self.worker.send(*event)?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+        self.worker.flush()?;
         Ok(())
     }
 
@@ -261,21 +278,52 @@ impl Observer for ConsoleLogger {
 // TODO maybe upgrade to multicast eventually for more complicated observers?
 pub struct MultiObserver<const NUM_OBSERVERS: usize> {
     observers: [Box<dyn Observer>; NUM_OBSERVERS],
+    // First flush/finish failure; fail-stop so a later log cannot
+    // reach only the children that are still healthy.
+    failure: Option<String>,
 }
 
 impl<const NUM: usize> MultiObserver<NUM> {
     pub fn new(observers: [Box<dyn Observer>; NUM]) -> Self {
-        Self { observers }
+        Self {
+            observers,
+            failure: None,
+        }
+    }
+
+    fn record(&mut self, error: Box<dyn Error>) -> Box<dyn Error> {
+        self.failure.get_or_insert_with(|| error.to_string());
+        error
     }
 }
 
 impl<const NUM: usize> Observer for MultiObserver<NUM> {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
+        if let Some(failure) = &self.failure {
+            return Err(failure.clone().into());
+        }
         for observer in &mut self.observers {
             observer.log(event)?;
         }
         Ok(())
     }
+
+    fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+        // Flush every child even if one fails, so healthy queues
+        // still drain; the first failure wins.
+        let mut first_error = None;
+        for observer in &mut self.observers {
+            if let Err(error) = observer.flush() {
+                first_error.get_or_insert(error);
+            }
+        }
+        match (self.failure.clone(), first_error) {
+            (Some(failure), _) => Err(failure.into()),
+            (None, Some(error)) => Err(self.record(error)),
+            (None, None) => Ok(()),
+        }
+    }
+
     fn finish(&mut self) -> Result<(), Box<dyn Error>> {
         let mut first_error = None;
         for observer in &mut self.observers {
@@ -283,7 +331,11 @@ impl<const NUM: usize> Observer for MultiObserver<NUM> {
                 first_error.get_or_insert(error);
             }
         }
-        first_error.map_or(Ok(()), Err)
+        match (self.failure.clone(), first_error) {
+            (Some(failure), _) => Err(failure.into()),
+            (None, Some(error)) => Err(self.record(error)),
+            (None, None) => Ok(()),
+        }
     }
 }
 
@@ -333,6 +385,11 @@ impl Observer for BufferedFileObserver {
         Ok(())
     }
 
+    fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+        self.worker.flush()?;
+        Ok(())
+    }
+
     fn finish(&mut self) -> Result<(), Box<dyn Error>> {
         self.worker.shutdown()?;
         Ok(())
@@ -358,6 +415,14 @@ struct MemoryMappedFileObserverState {
 impl Observer for MemoryMappedFileObserver {
     fn log(&mut self, event: &TimedEvent) -> Result<(), Box<dyn Error>> {
         self.worker.send(*event)?;
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+        // No truncation here: the file stays at grown capacity and
+        // later events keep appending; finish truncates to the
+        // logical length the flush hook publishes.
+        self.worker.flush()?;
         Ok(())
     }
 
@@ -740,5 +805,158 @@ mod tests {
         assert_eq!(observer.finish().unwrap_err().to_string(), "flush failed");
         drop(observer);
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_observers_flush_mid_stream_and_continue() {
+        let buffered_path = temp_path("buffered-flush");
+        let mmap_path = temp_path("mmap-flush");
+        let mut buffered = BufferedFileObserver::new(File::create(&buffered_path).unwrap());
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&mmap_path)
+            .unwrap();
+        let mut mmap = MemoryMappedFileObserver::new(file, 4096).unwrap();
+        let event = |sequence| TimedEvent {
+            event: Event::New(LimitOrder {
+                id: sequence + 1,
+                side: Side::Buy,
+                price: Price::new(100).unwrap(),
+                quantity: Quantity::new(1).unwrap(),
+            }),
+            sequence,
+            time: 5,
+        };
+
+        // Flushing before any event is a no-op barrier.
+        buffered.flush().unwrap();
+        mmap.flush().unwrap();
+        assert!(fs::read(&buffered_path).unwrap().is_empty());
+
+        buffered.log(&event(0)).unwrap();
+        mmap.log(&event(0)).unwrap();
+        buffered.flush().unwrap();
+        mmap.flush().unwrap();
+        // Buffered bytes reached the file; mmap flushed without
+        // truncating its grown capacity away.
+        let buffered_bytes = fs::read(&buffered_path).unwrap();
+        assert_eq!(buffered_bytes.len(), LOG_HEADER_LEN + 54);
+        let mmap_bytes = fs::read(&mmap_path).unwrap();
+        assert_eq!(mmap_bytes.len(), 4096);
+        assert_eq!(&mmap_bytes[..buffered_bytes.len()], buffered_bytes);
+
+        // Both stay usable after a successful flush.
+        buffered.log(&event(1)).unwrap();
+        mmap.log(&event(1)).unwrap();
+        buffered.flush().unwrap();
+        mmap.flush().unwrap();
+        let buffered_bytes = fs::read(&buffered_path).unwrap();
+        assert_eq!(buffered_bytes.len(), LOG_HEADER_LEN + 2 * 54);
+        assert_eq!(
+            &fs::read(&mmap_path).unwrap()[..buffered_bytes.len()],
+            buffered_bytes
+        );
+
+        buffered.finish().unwrap();
+        mmap.finish().unwrap();
+        assert_eq!(fs::read(&mmap_path).unwrap(), buffered_bytes);
+        // Flush after finish reports the drained outcome.
+        buffered.flush().unwrap();
+        mmap.flush().unwrap();
+        drop(buffered);
+        drop(mmap);
+        fs::remove_file(buffered_path).unwrap();
+        fs::remove_file(mmap_path).unwrap();
+    }
+
+    #[test]
+    fn buffered_flush_error_mid_session_is_fail_stop() {
+        let path = temp_path("readonly-flush");
+        File::create(&path).unwrap();
+        let mut observer = BufferedFileObserver::new(File::open(&path).unwrap());
+        observer.log(&Event::Cancel { order_id: 1 }.into()).unwrap();
+        let error = observer.flush().unwrap_err().to_string();
+        assert_eq!(
+            observer
+                .log(&Event::Cancel { order_id: 2 }.into())
+                .unwrap_err()
+                .to_string(),
+            error
+        );
+        assert_eq!(observer.flush().unwrap_err().to_string(), error);
+        assert_eq!(observer.finish().unwrap_err().to_string(), error);
+        drop(observer);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn multi_flush_drains_every_child_and_first_error_wins() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Counter {
+            logs: Arc<AtomicUsize>,
+            flushes: Arc<AtomicUsize>,
+            finishes: Arc<AtomicUsize>,
+        }
+        impl Observer for Counter {
+            fn log(&mut self, _: &TimedEvent) -> Result<(), Box<dyn Error>> {
+                self.logs.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+                self.finishes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        struct FailingFlush(&'static str);
+        impl Observer for FailingFlush {
+            fn log(&mut self, _: &TimedEvent) -> Result<(), Box<dyn Error>> {
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+                Err(io::Error::other(self.0).into())
+            }
+            fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+                Err(io::Error::other("finish failed").into())
+            }
+        }
+
+        let logs = Arc::new(AtomicUsize::new(0));
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let mut multi = MultiObserver::new([
+            Box::new(FailingFlush("first flush failed")) as Box<dyn Observer>,
+            Box::new(Counter {
+                logs: Arc::clone(&logs),
+                flushes: Arc::clone(&flushes),
+                finishes: Arc::clone(&finishes),
+            }),
+            Box::new(FailingFlush("second flush failed")),
+        ]);
+        multi.log(&Event::Cancel { order_id: 1 }.into()).unwrap();
+        assert_eq!(multi.flush().unwrap_err().to_string(), "first flush failed");
+        // The healthy child drained despite the earlier failure.
+        assert_eq!(flushes.load(Ordering::Relaxed), 1);
+        // Fail-stop: no partial fan-out after the failure.
+        assert_eq!(
+            multi
+                .log(&Event::Cancel { order_id: 2 }.into())
+                .unwrap_err()
+                .to_string(),
+            "first flush failed"
+        );
+        assert_eq!(logs.load(Ordering::Relaxed), 1);
+        assert_eq!(multi.flush().unwrap_err().to_string(), "first flush failed");
+        assert_eq!(
+            multi.finish().unwrap_err().to_string(),
+            "first flush failed"
+        );
+        assert_eq!(finishes.load(Ordering::Relaxed), 1);
     }
 }
