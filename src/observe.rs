@@ -278,8 +278,8 @@ impl Observer for ConsoleLogger {
 // TODO maybe upgrade to multicast eventually for more complicated observers?
 pub struct MultiObserver<const NUM_OBSERVERS: usize> {
     observers: [Box<dyn Observer>; NUM_OBSERVERS],
-    // First flush/finish failure; fail-stop so a later log cannot
-    // reach only the children that are still healthy.
+    // First failure; fail-stop so a later log cannot reach only
+    // the children that are still healthy.
     failure: Option<String>,
 }
 
@@ -302,10 +302,18 @@ impl<const NUM: usize> Observer for MultiObserver<NUM> {
         if let Some(failure) = &self.failure {
             return Err(failure.clone().into());
         }
+        // Deliver to every child even if one fails, so healthy
+        // children stay complete up to the failure; then fail-stop.
+        let mut first_error = None;
         for observer in &mut self.observers {
-            observer.log(event)?;
+            if let Err(error) = observer.log(event) {
+                first_error.get_or_insert(error);
+            }
         }
-        Ok(())
+        match first_error {
+            Some(error) => Err(self.record(error)),
+            None => Ok(()),
+        }
     }
 
     fn flush(&mut self) -> Result<(), Box<dyn Error>> {
@@ -958,5 +966,96 @@ mod tests {
             "first flush failed"
         );
         assert_eq!(finishes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn multi_log_failure_is_latched_and_fail_stop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Default)]
+        struct Counts {
+            logs: AtomicUsize,
+            flushes: AtomicUsize,
+            finishes: AtomicUsize,
+        }
+        struct Counter(Arc<Counts>);
+        impl Observer for Counter {
+            fn log(&mut self, _: &TimedEvent) -> Result<(), Box<dyn Error>> {
+                self.0.logs.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn flush(&mut self) -> Result<(), Box<dyn Error>> {
+                self.0.flushes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            fn finish(&mut self) -> Result<(), Box<dyn Error>> {
+                self.0.finishes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        struct FailingLog {
+            message: &'static str,
+            attempts: Arc<AtomicUsize>,
+        }
+        impl Observer for FailingLog {
+            fn log(&mut self, _: &TimedEvent) -> Result<(), Box<dyn Error>> {
+                self.attempts.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::other(self.message).into())
+            }
+        }
+
+        let before = Arc::new(Counts::default());
+        let after = Arc::new(Counts::default());
+        let first_attempts = Arc::new(AtomicUsize::new(0));
+        let second_attempts = Arc::new(AtomicUsize::new(0));
+        let mut multi = MultiObserver::new([
+            Box::new(Counter(Arc::clone(&before))) as Box<dyn Observer>,
+            Box::new(FailingLog {
+                message: "first log failed",
+                attempts: Arc::clone(&first_attempts),
+            }),
+            Box::new(FailingLog {
+                message: "second log failed",
+                attempts: Arc::clone(&second_attempts),
+            }),
+            Box::new(Counter(Arc::clone(&after))),
+        ]);
+
+        // Every child is attempted; the first failure wins and the
+        // healthy children each receive the event exactly once.
+        assert_eq!(
+            multi
+                .log(&Event::Cancel { order_id: 1 }.into())
+                .unwrap_err()
+                .to_string(),
+            "first log failed"
+        );
+        assert_eq!(before.logs.load(Ordering::Relaxed), 1);
+        assert_eq!(after.logs.load(Ordering::Relaxed), 1);
+        assert_eq!(first_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(second_attempts.load(Ordering::Relaxed), 1);
+
+        // Fail-stop: later logs report the latched error without
+        // re-delivering to any child.
+        assert_eq!(
+            multi
+                .log(&Event::Cancel { order_id: 2 }.into())
+                .unwrap_err()
+                .to_string(),
+            "first log failed"
+        );
+        assert_eq!(before.logs.load(Ordering::Relaxed), 1);
+        assert_eq!(after.logs.load(Ordering::Relaxed), 1);
+        assert_eq!(first_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(second_attempts.load(Ordering::Relaxed), 1);
+
+        // Flush/finish still drain and close healthy children, but
+        // report the latched log failure.
+        assert_eq!(multi.flush().unwrap_err().to_string(), "first log failed");
+        assert_eq!(before.flushes.load(Ordering::Relaxed), 1);
+        assert_eq!(after.flushes.load(Ordering::Relaxed), 1);
+        assert_eq!(multi.finish().unwrap_err().to_string(), "first log failed");
+        assert_eq!(before.finishes.load(Ordering::Relaxed), 1);
+        assert_eq!(after.finishes.load(Ordering::Relaxed), 1);
     }
 }

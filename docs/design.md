@@ -54,16 +54,17 @@ usable after success. `OrderBook::flush` exposes that barrier mid-session.
 reports its first write/flush error. Finalization is attempted even after a
 write or flush error, and the first failure wins: after one, built-in observers
 are fail-stop and later log/flush/finish calls report that error, as do later
-book commands. MultiObserver flushes and finishes every child even if one
-fails. Successful mmap completion flushes the
+book commands. MultiObserver logs to, flushes, and finishes every child even
+if one fails, latching the first failure so later events are not partially
+fanned out. Successful mmap completion flushes the
 map, publishes its logical size once, and truncates the backing file after the
 mapping is dropped. Repeated completion calls are supported; logging after
 completion returns an error. Drop joins workers but cannot report errors.
 
 `OrderBook::finish` consumes the book and completes its observer. An error detected
 while publishing is returned as `BookError::ObserverFailure`; subsequent commands
-return that failure. A failed command may already have modified the book. Earlier
-observers in a fan-out may already have received an event when a later one fails.
+return that failure. A failed command may already have modified the book. Other
+observers in a fan-out may already have received an event when one fails.
 Do not retry the command as though it was rejected before execution.
 
 The buffered writer flushes userspace buffers to the OS. Mmap calls map flush;
